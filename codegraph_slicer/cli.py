@@ -46,6 +46,10 @@ def _xml_text(raw: str) -> str:
     return _saxutils.escape(_clean_xml10(raw))
 
 
+def _hybrid_text(value: object) -> str:
+    return _xml_text(" ".join(str(value).splitlines()))
+
+
 def _fence_lang(path: str) -> str:
     if path.endswith(".java"):
         return "java"
@@ -329,22 +333,24 @@ def _xml_data_contracts(contracts: list[dict]) -> list[str]:
             f'path={_xml_attr(c["path"])} table={_xml_attr(c["table"])}>'
         )
         for flt in c.get("filters", ()):
-            lines.append(f"      <filter>{_saxutils.escape(flt)}</filter>")
+            lines.append(f"      <filter>{_xml_text(str(flt))}</filter>")
         if c.get("columns"):
             mapped = ", ".join(f"{k}={v}" for k, v in c["columns"].items())
-            if c.get("truncated") and c.get("total_columns"):
-                rem = int(c["total_columns"]) - len(c["columns"])
+            raw_total = c.get("total_columns")
+            total_cols = raw_total if isinstance(raw_total, int) and not isinstance(raw_total, bool) else 0
+            if c.get("truncated") and total_cols > len(c["columns"]):
+                rem = total_cols - len(c["columns"])
                 lines.append(
-                    f'      <columns total="{int(c["total_columns"])}" truncated="true">'
-                    f'{_saxutils.escape(mapped + f" (+{rem} more)")}</columns>'
+                    f'      <columns total="{total_cols}" truncated="true">'
+                    f'{_xml_text(mapped + f" (+{rem} more)")}</columns>'
                 )
             else:
-                lines.append(f"      <columns>{_saxutils.escape(mapped)}</columns>")
+                lines.append(f"      <columns>{_xml_text(mapped)}</columns>")
         for rel in c.get("relations", ()):
-            lines.append(f"      <relation>{_saxutils.escape(rel)}</relation>")
+            lines.append(f"      <relation>{_xml_text(str(rel))}</relation>")
         if c.get("pii_columns"):
             lines.append(
-                f"      <pii_columns>{_saxutils.escape(', '.join(c['pii_columns']))}</pii_columns>"
+                f"      <pii_columns>{_xml_text(', '.join(str(p) for p in c['pii_columns']))}</pii_columns>"
             )
         lines.append("    </data_contract>")
     lines.append("  </data_contracts>")
@@ -387,11 +393,11 @@ def render_xml_report(result, *, hybrid=False):
         for entity in result["entities"]:
             if hybrid:
                 blocks.append(
-                    f'    {_saxutils.escape(str(entity.get("id", "")))} '
-                    f'[{_saxutils.escape(str(entity.get("kind", "")))}] '
-                    f'{_saxutils.escape(str(entity.get("symbol", "")))} '
-                    f'({_saxutils.escape(str(entity.get("path", "")))}:{entity.get("line", "")}) :: '
-                    f'{_saxutils.escape(str(entity.get("signature", "")))}'
+                    f'    {_hybrid_text(entity.get("id", ""))} '
+                    f'[{_hybrid_text(entity.get("kind", ""))}] '
+                    f'{_hybrid_text(entity.get("symbol", ""))} '
+                    f'({_hybrid_text(entity.get("path", ""))}:{_hybrid_text(entity.get("line", ""))}) :: '
+                    f'{_hybrid_text(entity.get("signature", ""))}'
                 )
             else:
                 blocks.append(
@@ -407,9 +413,9 @@ def render_xml_report(result, *, hybrid=False):
         for edge in result["edges"]:
             if hybrid:
                 blocks.append(
-                    f'    {_saxutils.escape(str(edge.get("from", "")))} '
-                    f'-[{_saxutils.escape(str(edge.get("kind", "")))}@{_saxutils.escape(str(edge.get("line", "")))}]-> '
-                    f'{_saxutils.escape(str(edge.get("to", "")))}'
+                    f'    {_hybrid_text(edge.get("from", ""))} '
+                    f'-[{_hybrid_text(edge.get("kind", ""))}@{_hybrid_text(edge.get("line", ""))}]-> '
+                    f'{_hybrid_text(edge.get("to", ""))}'
                 )
             else:
                 blocks.append(
@@ -424,10 +430,10 @@ def render_xml_report(result, *, hybrid=False):
             for diag in result["diagnostics"]:
                 if hybrid:
                     blocks.append(
-                        f'    {_saxutils.escape(str(diag.get("source", "")))} '
-                        f'-[{_saxutils.escape(str(diag.get("kind", "")))}@{_saxutils.escape(str(diag.get("line", "")))}]-> '
-                        f'{_saxutils.escape(str(diag.get("target", "")))} '
-                        f'({_saxutils.escape(str(diag.get("reason", "")))})'
+                        f'    {_hybrid_text(diag.get("source", ""))} '
+                        f'-[{_hybrid_text(diag.get("kind", ""))}@{_hybrid_text(diag.get("line", ""))}]-> '
+                        f'{_hybrid_text(diag.get("target", ""))} '
+                        f'({_hybrid_text(diag.get("reason", ""))})'
                     )
                 else:
                     blocks.append(
@@ -463,11 +469,11 @@ def render_xml_report(result, *, hybrid=False):
             for entity in file.get("entities", []):
                 if hybrid:
                     blocks.append(
-                        f'    {_saxutils.escape(str(entity.get("id", "")))} '
-                        f'[{_saxutils.escape(str(entity.get("kind", "")))}] '
-                        f'{_saxutils.escape(str(entity.get("name", "")))} '
-                        f'(L{_saxutils.escape(str(entity.get("line", "")))}) :: '
-                        f'{_saxutils.escape(str(entity.get("signature", "")))}'
+                        f'    {_hybrid_text(entity.get("id", ""))} '
+                        f'[{_hybrid_text(entity.get("kind", ""))}] '
+                        f'{_hybrid_text(entity.get("name", ""))} '
+                        f'(L{_hybrid_text(entity.get("line", ""))}) :: '
+                        f'{_hybrid_text(entity.get("signature", ""))}'
                     )
                 else:
                     blocks.append(
@@ -483,9 +489,9 @@ def render_xml_report(result, *, hybrid=False):
             for edge in result["edges"]:
                 if hybrid:
                     blocks.append(
-                        f'    {_saxutils.escape(str(edge.get("from", "")))} '
-                        f'-[{_saxutils.escape(str(edge.get("kind", "")))}]-> '
-                        f'{_saxutils.escape(str(edge.get("to", "")))}'
+                        f'    {_hybrid_text(edge.get("from", ""))} '
+                        f'-[{_hybrid_text(edge.get("kind", ""))}]-> '
+                        f'{_hybrid_text(edge.get("to", ""))}'
                     )
                 else:
                     blocks.append(
@@ -494,6 +500,15 @@ def render_xml_report(result, *, hybrid=False):
                         f'to={_xml_attr(edge.get("to", ""))} />'
                     )
             blocks.append("  </edges>")
+        if result.get("omitted"):
+            omitted_lines = []
+            for k, v in result["omitted"].items():
+                if v:
+                    omitted_lines.append(f'    <{_hybrid_text(k)} count="{_hybrid_text(v)}" />')
+            if omitted_lines:
+                blocks.append("  <omitted>")
+                blocks.extend(omitted_lines)
+                blocks.append("  </omitted>")
         blocks.append("</repository_outline>")
         return "\n".join(blocks)
 
@@ -512,12 +527,16 @@ def render_xml_report(result, *, hybrid=False):
             caller_dicts = raw_callers if isinstance(raw_callers, list) else []
         for caller in caller_dicts:
             if hybrid:
-                blocks.append(
-                    f'  {_saxutils.escape(str(caller.get("id", "")))} '
-                    f'[d={_saxutils.escape(str(caller.get("depth", "")))}] '
-                    f'{_saxutils.escape(str(caller.get("symbol", "")))} '
-                    f'({_saxutils.escape(str(caller.get("file", "")))}:{_saxutils.escape(str(caller.get("line", "")))})'
-                )
+                raw_cid = caller.get("id", "")
+                cid = _hybrid_text(raw_cid) if raw_cid not in (None, "") else ""
+                depth = _hybrid_text(caller.get("depth", ""))
+                sym = _hybrid_text(caller.get("symbol", ""))
+                raw_file = caller.get("file", "")
+                cfile = _hybrid_text(raw_file) if raw_file not in (None, "") else ""
+                cline = _hybrid_text(caller.get("line", ""))
+                prefix = f"{cid} " if cid else ""
+                loc = f"{cfile}:{cline}" if cfile else f"L{cline}"
+                blocks.append(f"  {prefix}[d={depth}] {sym} ({loc})")
             else:
                 blocks.append(
                     f'  <caller id={_xml_attr(caller.get("id", ""))} '
@@ -690,6 +709,37 @@ def _scale_recommendation(store: GraphStore):
     return rec
 
 
+class _OutlinePayloadEstimator:
+    """Exact rendered token estimator for repository outlines across output formats."""
+
+    def __init__(self, render_tokens_fn):
+        self._render_tokens_fn = render_tokens_fn
+
+    def estimate_outline(self, files, edges, omitted, tokens=0):
+        candidate_files = [
+            {"id": file_id, "path": path, "entities": entities}
+            for file_id, path, entities in files
+        ]
+        cur = int(tokens or 0)
+        for _ in range(8):
+            payload = {
+                "schema_version": 1,
+                "tokens": cur,
+                "files": candidate_files,
+                "edges": edges,
+            }
+            if omitted:
+                payload["omitted"] = omitted
+            est = self._render_tokens_fn(payload)
+            if est == cur:
+                return est
+            cur = est
+        return cur
+
+    def __call__(self, payload):
+        return self._render_tokens_fn(payload)
+
+
 def _scale_render_estimator(output_format, recommendation):
     def estimate(candidate):
         candidate = {**candidate, "scale_recommendation": recommendation}
@@ -698,7 +748,7 @@ def _scale_render_estimator(output_format, recommendation):
             if output_format == "json" else
             _markdown(candidate) if output_format == "markdown" else _xml(candidate, hybrid=(output_format == "hybrid"))
         )
-    return estimate
+    return _OutlinePayloadEstimator(estimate)
 
 
 def _render_budget_estimator(output_format, markdown_est=None):
@@ -706,7 +756,7 @@ def _render_budget_estimator(output_format, markdown_est=None):
         return markdown_est if markdown_est is not None else (lambda candidate: rendered_tokens(_markdown(candidate)))
     if output_format in ("xml", "hybrid"):
         is_hybrid = output_format == "hybrid"
-        return lambda candidate: rendered_tokens(_xml(candidate, hybrid=is_hybrid))
+        return _OutlinePayloadEstimator(lambda candidate: rendered_tokens(_xml(candidate, hybrid=is_hybrid)))
     return None
 
 
