@@ -4,8 +4,8 @@ description: >-
   Proactively use whenever `codegraph-slicer` is installed and you are implementing features, fixing bugs,
   refactoring, debugging, or answering structural questions in any Python (.py), Java (.java), TypeScript (.ts, .tsx),
   or JavaScript (.js, .jsx, .mjs, .cjs) codebase—before reading large source files (>=300 lines) or grepping across
-  packages. Static code graph (`v0.3.14`): sync, map (--recommend-workflow), route, slice (--db or zero-setup --root
-  lazy mode, --contracts), impact, flow, and delta. Not for runtime behavior or running tests.
+  packages. Static code graph (`v0.3.15`): sync, map (--recommend-workflow), route, slice (--db or zero-setup --root
+  lazy mode, --outline --format hybrid, --contracts), impact, flow, and delta. Not for runtime behavior or running tests.
 ---
 
 # codegraph-slicer
@@ -83,8 +83,8 @@ Errors go to stderr with exit 2. An empty result is exit 0.
 - One function/method with its types, production callers and callees: `codegraph-slicer slice --db "$GRAPH" package.module:func --format xml` (use `--outline` or `impact` to include test callers)
 - Lazy target-seeded slice without upfront `sync` (ideal for 10k+ file monorepos or remote GitHub repos when you already have a path/symbol anchor): `codegraph-slicer slice --root . path/to/File.java:Class.method --format xml` (or `--root . --ref <sha>` to read exact Git commit objects, or `--repo owner/name --ref main --no-callers` via `gh` CLI; controlled by `--source-mode {auto,local,remote}`, `--cache-dir`, `--no-cache`, `--refresh-cache`, and bounded by `--max-files 40`, `--max-hops 2`, `--no-callers`).
 - Several symbols: pass every anchor to one `slice` call (`slice --db "$GRAPH" pkg.mod:a pkg.mod:b --format xml`), not a shell loop. One call deduplicates enclosing classes, shared types, and callers across anchors.
-- Structure only (callers, callees, types, no bodies): `slice --outline`. Outlines are not always small; keep the default budget.
-- Bounded transitive callers: `codegraph-slicer impact package.module:func --db "$GRAPH" --max-depth 3 --max-nodes 200 --format markdown` (or `--format xml`)
+- Structure only (callers, callees, types, no bodies): `slice --outline --format hybrid` (compact line-oriented XML envelope; ~29% fewer prompt tokens than `--format xml`). Outlines are not always small; keep the default budget.
+- Bounded transitive callers: `codegraph-slicer impact package.module:func --db "$GRAPH" --max-depth 3 --max-nodes 200 --format hybrid` (or `--format markdown` / `--format xml`)
 - Where does a value come from (backward line slice): `codegraph-slicer flow --db "$GRAPH" package.module:func --variable total --line 42 --format markdown`
 - What a value feeds (forward data slice): `codegraph-slicer flow --db "$GRAPH" package.module:func --variable x --direction forward --data-only --format markdown`
 - Branch vs base: sync each revision into its own database, then diff them:

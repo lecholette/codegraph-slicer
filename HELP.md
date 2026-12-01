@@ -56,7 +56,7 @@ the static-analysis limits (see [Analysis limits](#analysis-limits)).
 ```text
 codegraph-slicer sync ROOT --db DATABASE [--revision REVISION]
                            [--scope PATH ...] [--skip-unparseable]
-                           [--format json|markdown|xml]
+                           [--format json|markdown|xml|hybrid]
 ```
 
 `ROOT` is a workspace directory or Git repository. Without `--revision`, sync
@@ -119,7 +119,7 @@ Next, pass the created database to `map` or `slice`.
 ```text
 codegraph-slicer map --db DATABASE [--seed MODULE_OR_PATH ...]
                       [--max-tokens N] [--outline] [--recommend-workflow]
-                      [--format json|markdown|xml]
+                      [--format json|markdown|xml|hybrid]
 ```
 
 `--db` must name an existing index and is opened read-only. Repeat `--seed` to
@@ -191,7 +191,7 @@ its implementation and related context.
 
 ```text
 codegraph-slicer route --db DATABASE --prompt PROMPT [--snapshot]
-                       [--format json|markdown|xml]
+                       [--format json|markdown|xml|hybrid]
 ```
 
 `route` resolves file and symbol tokens mentioned in `PROMPT` against an
@@ -216,7 +216,7 @@ codegraph-slicer slice (--db DATABASE | --root ROOT | --repo REPO) ANCHOR [ANCHO
                        [--include-imports] [--target-mode full|skeleton]
                        [--dedup-session] [--dedup-session-id ID] [--contracts]
                        [--max-files N] [--max-hops N] [--no-callers]
-                       [--snapshot] [--format json|markdown|xml]
+                       [--snapshot] [--format json|markdown|xml|hybrid]
 ```
 
 Pass `--db DATABASE` (an existing index opened read-only), `--root ROOT`
@@ -325,7 +325,7 @@ indexed symbol or module from the map/database.
 ```text
 codegraph-slicer impact ANCHOR --db DATABASE [--max-depth N] [--max-nodes N]
                          [--unknown-boundaries N] [--max-tokens N]
-                         [--snapshot] [--format json|markdown|xml]
+                         [--snapshot] [--format json|markdown|xml|hybrid]
 ```
 
 `impact` follows resolved `CALLS` edges backward from one indexed function or
@@ -363,7 +363,7 @@ codegraph-slicer delta --base-db DATABASE --head-db DATABASE
                        [--selected-test PATH ...] [--max-tokens N] [--full]
                        [--projection legacy|v2] [--anchor SYMBOL ...]
                        [--kind KIND ...] [--edge-sample-limit N]
-                       [--format json|markdown|xml]
+                       [--format json|markdown|xml|hybrid]
 ```
 
 Both databases must already exist and are opened read-only. They should contain
@@ -445,7 +445,7 @@ codegraph-slicer flow ANCHOR --db DATABASE [--variable NAME_OR_ACCESS_PATH]
                       [--line LINE] [--direction backward|forward]
                       [--data-only] [--max-tokens N]
                       [--snapshot] [--compact]
-                      [--format json|markdown|xml]
+                      [--format json|markdown|xml|hybrid]
 ```
 
 `flow` requires one observed function or method; module/class and ambiguous
@@ -580,9 +580,12 @@ estimate, not a tokenizer count.
 
 ## Results and errors
 
-Commands print JSON by default; `--format markdown` produces a readable report
-and `--format xml` an XML envelope (structured for `map`, `slice`, and `impact`;
-`delta` and `flow` wrap their JSON in `<codegraph_report>`). Successful commands exit `0`. Invalid input, unreadable
+Commands print JSON by default; `--format markdown` produces a readable report,
+`--format xml` produces an XML envelope (structured for `map`, `slice`, and `impact`;
+`delta` and `flow` wrap their JSON in `<codegraph_report>`), and `--format hybrid`
+produces a compact hybrid XML envelope (compact line-oriented entities, edges,
+diagnostics, and callers inside XML tags — ~29% fewer prompt tokens for `slice --outline`,
+`map --outline`, and `impact` with full XML validity). Successful commands exit `0`. Invalid input, unreadable
 source/database, unsupported syntax, an unknown anchor/seed, or a budget that
 cannot hold required content reports an error on stderr and exits `2`.
 Successful empty results are still JSON/Markdown output with exit `0` (for
