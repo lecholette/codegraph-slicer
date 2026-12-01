@@ -85,3 +85,24 @@ def test_impact_format_xml(tmp_path, capsys):
     assert '<caller id=' in out
     assert 'symbol="pkg.b:caller"' in out
     assert "</call_impact>" in out
+
+
+def test_slice_outline_format_hybrid(tmp_path, capsys):
+    import xml.etree.ElementTree as ET
+
+    db = _snapshot(tmp_path / "src", {
+        "pkg/a.py": (
+            "def foo(a: int = 1) -> int:\n"
+            "    return bar()\n\n"
+            "def bar():\n"
+            "    return 1\n"
+        ),
+    })
+    exit_code = main(["slice", "--db", str(db), "pkg.a:foo", "--outline", "--format", "hybrid"])
+    assert exit_code == 0
+    out = capsys.readouterr().out
+    assert "<slice_outline" in out
+    assert "[function] pkg.a:foo" in out
+    assert "-[CALLS@" in out
+    assert "<entity id=" not in out
+    ET.fromstring(out)

@@ -111,3 +111,37 @@ def test_slice_outline_keeps_required_graph_when_anchor_diagnostics_do_not_fit(
     assert payload["edges"] == []
     assert payload["diagnostics"] == []
     assert payload["omitted"] == {"edges": 1, "diagnostics": 12}
+
+
+def test_slice_outline_emits_data_contracts_for_orm_entities(tmp_path, capsys):
+    db = _snapshot(tmp_path / "orm", {
+        "models.py": (
+            "class User:\n"
+            "    __tablename__ = 'users'\n"
+            "    id = Column(Integer)\n"
+            "    email = Column(String)\n"
+        ),
+    })
+    assert main([
+        "slice", "--db", str(db), "--outline", "models:User", "--max-tokens", "4000", "--format", "xml",
+    ]) == 0
+    out = capsys.readouterr().out
+    assert "<data_contracts>" in out
+    assert 'table="users"' in out
+    assert "<pii_columns>email</pii_columns>" in out
+
+
+def test_slice_outline_records_omitted_data_contracts_under_tight_budget(tmp_path, capsys):
+    db = _snapshot(tmp_path / "orm_tight", {
+        "models.py": (
+            "class User:\n"
+            "    __tablename__ = 'users'\n"
+            "    id = Column(Integer)\n"
+            "    email = Column(String)\n"
+        ),
+    })
+    assert main([
+        "slice", "--db", str(db), "--outline", "models:User", "--max-tokens", "75",
+    ]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload.get("omitted", {}).get("data_contracts") == 1

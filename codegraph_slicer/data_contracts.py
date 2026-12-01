@@ -60,9 +60,10 @@ class DataContract:
     columns: dict[str, str]
     relations: tuple[str, ...]
     pii_columns: tuple[str, ...]
+    total_columns: int = 0
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "symbol": self.symbol,
             "path": self.path,
             "table": self.table,
@@ -71,6 +72,10 @@ class DataContract:
             "relations": list(self.relations),
             "pii_columns": list(self.pii_columns),
         }
+        if self.total_columns > len(self.columns):
+            out["total_columns"] = self.total_columns
+            out["truncated"] = True
+        return out
 
 
 def _is_pii_name(name: str) -> bool:
@@ -207,7 +212,7 @@ def _scan_java_fields(body: str) -> tuple[dict[str, str], tuple[str, ...], tuple
         _record_java_field(decl, pending_col, pending_rel, columns, relations, pii)
         pending_col = None
         pending_rel = None
-    return dict(list(columns.items())[:12]), tuple(relations), tuple(dict.fromkeys(pii))
+    return dict(list(columns.items())[:12]), len(columns), tuple(relations), tuple(dict.fromkeys(pii))
 
 
 def _extract_table_name(header_text: str, symbol: str) -> str:
@@ -229,7 +234,7 @@ def _extract_java_entity_contract(
         return None
     table = _extract_table_name(header_text, symbol)
     filters = tuple(_RESTRICTION_RE.findall(header_text))
-    columns, relations, pii = _scan_java_fields(body)
+    columns, total_columns, relations, pii = _scan_java_fields(body)
     return DataContract(
         symbol=symbol,
         path=path,
@@ -238,6 +243,7 @@ def _extract_java_entity_contract(
         columns=columns,
         relations=relations,
         pii_columns=pii,
+        total_columns=total_columns,
     )
 
 
@@ -318,6 +324,7 @@ def _extract_python_orm_contract(symbol: str, path: str, body: str) -> DataContr
         columns=dict(list(columns.items())[:12]),
         relations=(),
         pii_columns=tuple(dict.fromkeys(pii)),
+        total_columns=len(columns),
     )
 
 
