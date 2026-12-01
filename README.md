@@ -8,7 +8,7 @@ Ask a coding agent to change a method in a large repository and it can spend its
 
 Install the CLI and bundled skill, and your agent automatically checks repository structure before drowning in raw file reads. Small, straightforward tasks bypass slicing and go directly to the files; large monoliths and cross-package changes get structural context first—either from a fast local SQLite index (`sync` + `slice --db`) or immediately with zero upfront indexing via target-seeded lazy slicing (`slice --root .`).
 
-**`v0.3.14`** · Python 3.12+ · **Python, Java, TypeScript, and JavaScript** · Apache 2.0
+**`v0.3.15`** · Python 3.12+ · **Python, Java, TypeScript, and JavaScript** · Apache 2.0
 
 ---
 
@@ -322,7 +322,11 @@ The XML slice organizes structural context into four deterministic sections (plu
 ```sh
 # Transitive caller blast radius before changing a signature or return contract:
 codegraph-slicer impact src/service/handler.py:RequestHandler.handle \
-  --db "$GRAPH" --max-depth 3 --max-nodes 200 --format markdown
+  --db "$GRAPH" --max-depth 3 --max-nodes 200 --format hybrid
+
+# Compact structural outline (~29% fewer tokens than verbose XML with full XML envelope validity):
+codegraph-slicer slice --db "$GRAPH" --outline --format hybrid \
+  src/service/handler.py:RequestHandler.handle
 
 # Intraprocedural Python control and data-flow slice for a specific variable:
 codegraph-slicer flow src/service/handler.py:RequestHandler.handle \

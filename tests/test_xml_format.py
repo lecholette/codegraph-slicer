@@ -106,3 +106,56 @@ def test_slice_outline_format_hybrid(tmp_path, capsys):
     assert "-[CALLS@" in out
     assert "<entity id=" not in out
     ET.fromstring(out)
+
+
+def test_map_outline_format_hybrid_and_scale_recommendation(tmp_path, capsys):
+    import xml.etree.ElementTree as ET
+
+    db = _snapshot(tmp_path / "src", {
+        "pkg/a.py": "from pkg.b import bar\ndef foo(x: int) -> int:\n    return bar(x)\n",
+        "pkg/b.py": "def bar(x: int) -> int:\n    return x + 1\n",
+    })
+    assert main(["map", "--db", str(db), "--outline", "--format", "xml", "--max-tokens", "8000"]) == 0
+    xml_out = capsys.readouterr().out
+    assert main([
+        "map", "--db", str(db), "--outline", "--recommend-workflow", "--format", "hybrid", "--max-tokens", "8000"
+    ]) == 0
+    hyb_out = capsys.readouterr().out
+    assert "<repository_outline" in hyb_out
+    assert "<ScaleRecommendation " in hyb_out
+    assert "[function] foo (L2) ::" in hyb_out
+    assert "<entity id=" not in hyb_out
+    assert len(hyb_out) < len(xml_out)
+    ET.fromstring(hyb_out)
+
+
+def test_impact_format_hybrid(tmp_path, capsys):
+    import xml.etree.ElementTree as ET
+
+    db = _snapshot(tmp_path / "src", {
+        "pkg/a.py": "def leaf(): pass\n",
+        "pkg/b.py": "from pkg.a import leaf\ndef caller(): leaf()\n",
+    })
+    assert main(["impact", "pkg.a:leaf", "--db", str(db), "--format", "hybrid"]) == 0
+    out = capsys.readouterr().out
+    assert "<call_impact" in out
+    assert "[d=1] pkg.b:caller" in out
+    assert "<caller id=" not in out
+    ET.fromstring(out)
+
+
+def test_slice_outline_format_hybrid_xml_escaping_with_diagnostics(tmp_path, capsys):
+    import xml.etree.ElementTree as ET
+
+    db = _snapshot(tmp_path / "src", {
+        "pkg/a.ts": (
+            "export function wrap<T>(x: T): T {\n"
+            "  return unknownHelper<T>(x) && other(x);\n"
+            "}\n"
+        ),
+    })
+    assert main(["slice", "--db", str(db), "pkg.a:wrap", "--outline", "--format", "hybrid"]) == 0
+    out = capsys.readouterr().out
+    assert "<slice_outline" in out
+    assert "<diagnostic " not in out
+    ET.fromstring(out)
