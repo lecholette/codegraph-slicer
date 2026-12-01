@@ -407,7 +407,9 @@ def render_xml_report(result, *, hybrid=False):
         for edge in result["edges"]:
             if hybrid:
                 blocks.append(
-                    f'    {edge.get("from", "")} -[{edge.get("kind", "")}@{edge.get("line", "")}]-> {edge.get("to", "")}'
+                    f'    {_saxutils.escape(str(edge.get("from", "")))} '
+                    f'-[{_saxutils.escape(str(edge.get("kind", "")))}@{_saxutils.escape(str(edge.get("line", "")))}]-> '
+                    f'{_saxutils.escape(str(edge.get("to", "")))}'
                 )
             else:
                 blocks.append(
@@ -420,13 +422,21 @@ def render_xml_report(result, *, hybrid=False):
         if result.get("diagnostics"):
             blocks.append("  <diagnostics>")
             for diag in result["diagnostics"]:
-                blocks.append(
-                    f'    <diagnostic source={_xml_attr(diag.get("source", ""))} '
-                    f'target={_xml_attr(diag.get("target", ""))} '
-                    f'kind={_xml_attr(diag.get("kind", ""))} '
-                    f'line={_xml_attr(diag.get("line", ""))} '
-                    f'reason={_xml_attr(diag.get("reason", ""))} />'
-                )
+                if hybrid:
+                    blocks.append(
+                        f'    {_saxutils.escape(str(diag.get("source", "")))} '
+                        f'-[{_saxutils.escape(str(diag.get("kind", "")))}@{_saxutils.escape(str(diag.get("line", "")))}]-> '
+                        f'{_saxutils.escape(str(diag.get("target", "")))} '
+                        f'({_saxutils.escape(str(diag.get("reason", "")))})'
+                    )
+                else:
+                    blocks.append(
+                        f'    <diagnostic source={_xml_attr(diag.get("source", ""))} '
+                        f'target={_xml_attr(diag.get("target", ""))} '
+                        f'kind={_xml_attr(diag.get("kind", ""))} '
+                        f'line={_xml_attr(diag.get("line", ""))} '
+                        f'reason={_xml_attr(diag.get("reason", ""))} />'
+                    )
             blocks.append("  </diagnostics>")
         if result.get("diagnostic_counts"):
             blocks.append("  <diagnostic_counts>")
@@ -451,22 +461,38 @@ def render_xml_report(result, *, hybrid=False):
         for file in result["files"]:
             blocks.append(f'  <file id={_xml_attr(file.get("id", ""))} path={_xml_attr(file.get("path", ""))}>')
             for entity in file.get("entities", []):
-                blocks.append(
-                    f'    <entity id={_xml_attr(entity.get("id", ""))} '
-                    f'kind={_xml_attr(entity.get("kind", ""))} '
-                    f'name={_xml_attr(entity.get("name", ""))} '
-                    f'line={_xml_attr(entity.get("line", ""))} '
-                    f'signature={_xml_attr(entity.get("signature", ""))} />'
-                )
+                if hybrid:
+                    blocks.append(
+                        f'    {_saxutils.escape(str(entity.get("id", "")))} '
+                        f'[{_saxutils.escape(str(entity.get("kind", "")))}] '
+                        f'{_saxutils.escape(str(entity.get("name", "")))} '
+                        f'(L{_saxutils.escape(str(entity.get("line", "")))}) :: '
+                        f'{_saxutils.escape(str(entity.get("signature", "")))}'
+                    )
+                else:
+                    blocks.append(
+                        f'    <entity id={_xml_attr(entity.get("id", ""))} '
+                        f'kind={_xml_attr(entity.get("kind", ""))} '
+                        f'name={_xml_attr(entity.get("name", ""))} '
+                        f'line={_xml_attr(entity.get("line", ""))} '
+                        f'signature={_xml_attr(entity.get("signature", ""))} />'
+                    )
             blocks.append("  </file>")
         if result.get("edges"):
             blocks.append("  <edges>")
             for edge in result["edges"]:
-                blocks.append(
-                    f'    <edge kind={_xml_attr(edge.get("kind", ""))} '
-                    f'from={_xml_attr(edge.get("from", ""))} '
-                    f'to={_xml_attr(edge.get("to", ""))} />'
-                )
+                if hybrid:
+                    blocks.append(
+                        f'    {_saxutils.escape(str(edge.get("from", "")))} '
+                        f'-[{_saxutils.escape(str(edge.get("kind", "")))}]-> '
+                        f'{_saxutils.escape(str(edge.get("to", "")))}'
+                    )
+                else:
+                    blocks.append(
+                        f'    <edge kind={_xml_attr(edge.get("kind", ""))} '
+                        f'from={_xml_attr(edge.get("from", ""))} '
+                        f'to={_xml_attr(edge.get("to", ""))} />'
+                    )
             blocks.append("  </edges>")
         blocks.append("</repository_outline>")
         return "\n".join(blocks)
@@ -485,13 +511,21 @@ def render_xml_report(result, *, hybrid=False):
         else:
             caller_dicts = raw_callers if isinstance(raw_callers, list) else []
         for caller in caller_dicts:
-            blocks.append(
-                f'  <caller id={_xml_attr(caller.get("id", ""))} '
-                f'symbol={_xml_attr(caller.get("symbol", ""))} '
-                f'depth={_xml_attr(caller.get("depth", ""))} '
-                f'file={_xml_attr(caller.get("file", ""))} '
-                f'line={_xml_attr(caller.get("line", ""))} />'
-            )
+            if hybrid:
+                blocks.append(
+                    f'  {_saxutils.escape(str(caller.get("id", "")))} '
+                    f'[d={_saxutils.escape(str(caller.get("depth", "")))}] '
+                    f'{_saxutils.escape(str(caller.get("symbol", "")))} '
+                    f'({_saxutils.escape(str(caller.get("file", "")))}:{_saxutils.escape(str(caller.get("line", "")))})'
+                )
+            else:
+                blocks.append(
+                    f'  <caller id={_xml_attr(caller.get("id", ""))} '
+                    f'symbol={_xml_attr(caller.get("symbol", ""))} '
+                    f'depth={_xml_attr(caller.get("depth", ""))} '
+                    f'file={_xml_attr(caller.get("file", ""))} '
+                    f'line={_xml_attr(caller.get("line", ""))} />'
+                )
         blocks.append("</call_impact>")
         return "\n".join(blocks)
 
@@ -662,7 +696,7 @@ def _scale_render_estimator(output_format, recommendation):
         return rendered_tokens(
             json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))
             if output_format == "json" else
-            _markdown(candidate) if output_format == "markdown" else _xml(candidate)
+            _markdown(candidate) if output_format == "markdown" else _xml(candidate, hybrid=(output_format == "hybrid"))
         )
     return estimate
 
@@ -905,7 +939,7 @@ def main(argv=None):
         epilog=f"Full cookbook and limitations: {Path(__file__).resolve().parent.parent / 'HELP.md'}",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--version", action="version", version="%(prog)s 0.3.14")
+    parser.add_argument("--version", action="version", version="%(prog)s 0.3.15")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sync = sub.add_parser(
         "sync",
@@ -1245,8 +1279,8 @@ def main(argv=None):
                         render_estimator=(
                             (lambda candidate: rendered_tokens(_markdown(candidate)))
                             if args.format == "markdown"
-                            else (lambda candidate: rendered_tokens(_xml(candidate)))
-                            if args.format == "xml"
+                            else (lambda candidate: rendered_tokens(_xml(candidate, hybrid=(args.format == "hybrid"))))
+                            if args.format in ("xml", "hybrid")
                             else (lambda candidate: rendered_tokens(json.dumps(
                                 candidate, ensure_ascii=False, separators=(",", ":")
                             )))
@@ -1258,8 +1292,8 @@ def main(argv=None):
                             (
                                 (lambda candidate: rendered_tokens(_markdown(candidate)))
                                 if args.format == "markdown"
-                                else (lambda candidate: rendered_tokens(_xml(candidate)))
-                                if args.format == "xml"
+                                else (lambda candidate: rendered_tokens(_xml(candidate, hybrid=(args.format == "hybrid"))))
+                                if args.format in ("xml", "hybrid")
                                 else (lambda candidate: rendered_tokens(json.dumps(
                                     candidate, ensure_ascii=False, separators=(",", ":")
                                 )))
