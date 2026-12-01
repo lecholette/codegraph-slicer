@@ -332,7 +332,14 @@ def _xml_data_contracts(contracts: list[dict]) -> list[str]:
             lines.append(f"      <filter>{_saxutils.escape(flt)}</filter>")
         if c.get("columns"):
             mapped = ", ".join(f"{k}={v}" for k, v in c["columns"].items())
-            lines.append(f"      <columns>{_saxutils.escape(mapped)}</columns>")
+            if c.get("truncated") and c.get("total_columns"):
+                rem = int(c["total_columns"]) - len(c["columns"])
+                lines.append(
+                    f'      <columns total="{int(c["total_columns"])}" truncated="true">'
+                    f'{_saxutils.escape(mapped + f" (+{rem} more)")}</columns>'
+                )
+            else:
+                lines.append(f"      <columns>{_saxutils.escape(mapped)}</columns>")
         for rel in c.get("relations", ()):
             lines.append(f"      <relation>{_saxutils.escape(rel)}</relation>")
         if c.get("pii_columns"):
@@ -360,15 +367,15 @@ def _markdown_data_contracts(contracts: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def _xml(result):
-    return render_xml_report(result)
+def _xml(result, *, hybrid=False):
+    return render_xml_report(result, hybrid=hybrid)
 
 
-def render_xml_report(result):
+def render_xml_report(result, *, hybrid=False):
     recommendation = result.get("scale_recommendation")
     if recommendation and ("items" in result or "files" in result):
         clean = {key: value for key, value in result.items() if key != "scale_recommendation"}
-        rendered = render_xml_report(clean)
+        rendered = render_xml_report(clean, hybrid=hybrid)
         attrs = " ".join(
             f"{key}={_xml_attr(str(value).lower() if isinstance(value, bool) else ','.join(value) if isinstance(value, list) else value)}"
             for key, value in recommendation.items()
@@ -378,23 +385,37 @@ def render_xml_report(result):
         blocks = [f'<slice_outline schema_version="{result["schema_version"]}" tokens="{result.get("tokens", 0)}">']
         blocks.append("  <entities>")
         for entity in result["entities"]:
-            blocks.append(
-                f'    <entity id={_xml_attr(entity.get("id", ""))} '
-                f'kind={_xml_attr(entity.get("kind", ""))} '
-                f'symbol={_xml_attr(entity.get("symbol", ""))} '
-                f'path={_xml_attr(entity.get("path", ""))} '
-                f'line={_xml_attr(entity.get("line", ""))} '
-                f'signature={_xml_attr(entity.get("signature", ""))} />'
-            )
+            if hybrid:
+                blocks.append(
+                    f'    {_saxutils.escape(str(entity.get("id", "")))} '
+                    f'[{_saxutils.escape(str(entity.get("kind", "")))}] '
+                    f'{_saxutils.escape(str(entity.get("symbol", "")))} '
+                    f'({_saxutils.escape(str(entity.get("path", "")))}:{entity.get("line", "")}) :: '
+                    f'{_saxutils.escape(str(entity.get("signature", "")))}'
+                )
+            else:
+                blocks.append(
+                    f'    <entity id={_xml_attr(entity.get("id", ""))} '
+                    f'kind={_xml_attr(entity.get("kind", ""))} '
+                    f'symbol={_xml_attr(entity.get("symbol", ""))} '
+                    f'path={_xml_attr(entity.get("path", ""))} '
+                    f'line={_xml_attr(entity.get("line", ""))} '
+                    f'signature={_xml_attr(entity.get("signature", ""))} />'
+                )
         blocks.append("  </entities>")
         blocks.append("  <edges>")
         for edge in result["edges"]:
-            blocks.append(
-                f'    <edge kind={_xml_attr(edge.get("kind", ""))} '
-                f'from={_xml_attr(edge.get("from", ""))} '
-                f'to={_xml_attr(edge.get("to", ""))} '
-                f'line={_xml_attr(edge.get("line", ""))} />'
-            )
+            if hybrid:
+                blocks.append(
+                    f'    {edge.get("from", "")} -[{edge.get("kind", "")}@{edge.get("line", "")}]-> {edge.get("to", "")}'
+                )
+            else:
+                blocks.append(
+                    f'    <edge kind={_xml_attr(edge.get("kind", ""))} '
+                    f'from={_xml_attr(edge.get("from", ""))} '
+                    f'to={_xml_attr(edge.get("to", ""))} '
+                    f'line={_xml_attr(edge.get("line", ""))} />'
+                )
         blocks.append("  </edges>")
         if result.get("diagnostics"):
             blocks.append("  <diagnostics>")
@@ -649,8 +670,9 @@ def _scale_render_estimator(output_format, recommendation):
 def _render_budget_estimator(output_format, markdown_est=None):
     if output_format == "markdown":
         return markdown_est if markdown_est is not None else (lambda candidate: rendered_tokens(_markdown(candidate)))
-    if output_format == "xml":
-        return lambda candidate: rendered_tokens(_xml(candidate))
+    if output_format in ("xml", "hybrid"):
+        is_hybrid = output_format == "hybrid"
+        return lambda candidate: rendered_tokens(_xml(candidate, hybrid=is_hybrid))
     return None
 
 
@@ -1043,7 +1065,7 @@ def main(argv=None):
     routing.add_argument("--snapshot", action="store_true", help="explicitly query cached historical bytes without checking source freshness")
     routing.add_argument("--prompt", required=True, help="task prompt to route against the indexed codegraph")
     for command in (sync, mapping, slicing, impact, flow, delta, routing):
-        command.add_argument("--format", choices=("json", "markdown", "xml"), default="json", help="output representation (default: json)")
+        command.add_argument("--format", choices=("json", "markdown", "xml", "hybrid"), default="json", help="output representation (default: json)")
     args = parser.parse_args(argv)
     if args.cmd == "delta" and args.edge_sample_limit is not None and args.edge_sample_limit < 1:
         parser.error("--edge-sample-limit must be at least 1")
@@ -1280,8 +1302,8 @@ def main(argv=None):
                         )
         if args.format == "markdown":
             rendered = _markdown(result)
-        elif args.format == "xml":
-            rendered = _xml(result)
+        elif args.format in ("xml", "hybrid"):
+            rendered = _xml(result, hybrid=(args.format == "hybrid"))
         else:
             rendered = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
         if args.cmd in ("map", "slice", "impact", "flow", "delta") and rendered_tokens(rendered) > args.max_tokens:
@@ -1290,7 +1312,7 @@ def main(argv=None):
                 label = "printed flow output"
             elif args.format == "markdown":
                 label = "rendered Markdown"
-            elif args.format == "xml":
+            elif args.format in ("xml", "hybrid"):
                 label = "rendered XML"
             else:
                 label = "printed JSON"

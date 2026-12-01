@@ -697,8 +697,19 @@ def _build_slice_outline_in_snapshot(
                 diagnostic_counts[source] = diagnostic_counts.get(source, 0) + 1
 
     omitted_diagnostics = 0
+    omitted_contracts = 0
+    outline_contracts: list[dict] = []
+    if entities:
+        try:
+            outline_contracts = extract_slice_data_contracts(
+                store,
+                {"target_implementations": [{"symbol": e["symbol"]} for e in entities]},
+            )
+            outline_contracts.sort(key=lambda c: (0 if c["symbol"] in roots else 1, c["symbol"]))
+        except Exception:
+            outline_contracts = []
 
-    def result_payload():
+    def result_payload(include_contracts: bool = True):
         payload = {
             "schema_version": 1,
             "tokens": 0,
@@ -707,9 +718,13 @@ def _build_slice_outline_in_snapshot(
             "diagnostics": diagnostics,
             "diagnostic_counts": dict(diagnostic_counts),
         }
+        if include_contracts and outline_contracts:
+            payload["data_contracts"] = outline_contracts
         omitted = {"edges": omitted_edges} if omitted_edges else {}
         if omitted_diagnostics:
             omitted["diagnostics"] = omitted_diagnostics
+        if omitted_contracts:
+            omitted["data_contracts"] = omitted_contracts
         if omitted:
             payload["omitted"] = omitted
         return _with_output_tokens(payload, render_estimator)
@@ -723,6 +738,13 @@ def _build_slice_outline_in_snapshot(
         source = next(reversed(diagnostic_counts))
         omitted_diagnostics += diagnostic_counts.pop(source)
         payload = result_payload()
+    while payload["tokens"] > max_tokens and len(outline_contracts) > len(roots):
+        outline_contracts.pop()
+        omitted_contracts += 1
+        payload = result_payload()
+    if payload["tokens"] > max_tokens and outline_contracts:
+        omitted_contracts += len(outline_contracts)
+        payload = result_payload(include_contracts=False)
     if payload["tokens"] > max_tokens:
         raise RequiredAnchorOverflow(
             f"required slice outline needs {payload['tokens']} tokens; budget is {max_tokens}"
