@@ -513,6 +513,24 @@ def extract_java_file(
         )
         if node.type == "interface_declaration" or is_abs_class:
             edges.append(Edge(sid, "*", "ABC_METHOD", 0))
+        elif node.type == "class_declaration" and type_mods is not None:
+            for mchild in type_mods.children:
+                if mchild.type in {"marker_annotation", "annotation"}:
+                    ann_ident = child_of_type(mchild, "identifier", "scoped_identifier")
+                    ann_name = (
+                        node_text(data, ann_ident).rsplit(".", 1)[-1]
+                        if ann_ident is not None
+                        else ""
+                    )
+                    if ann_name and ann_name not in {
+                        "SuppressWarnings",
+                        "Deprecated",
+                        "FunctionalInterface",
+                        "SafeVarargs",
+                        "Override",
+                    }:
+                        edges.append(Edge(sid, sid, "CLASS_DECORATED", s_line))
+                        break
 
         superclass_target: str | None = None
         super_node = child_of_type(node, "superclass")
@@ -746,6 +764,17 @@ def extract_java_file(
                                 emit(sid, ct, "CALLS", start_line(desc), in_test)
                 if ctype is not None and ctype.type == "generic_type":
                     emit_type_uses(sid, child_of_type(ctype, "type_arguments"), enclosing_types, in_test)
+            elif desc.type in {"class_literal", "method_reference"}:
+                ref_type = child_of_type(
+                    desc, "type_identifier", "scoped_type_identifier", "identifier"
+                )
+                ref_base = _base_type_name(data, ref_type) or (
+                    node_text(data, ref_type) if ref_type is not None else None
+                )
+                if ref_base and ref_base not in _JAVA_BUILTINS:
+                    resolved_ref = resolve_type_ref(ref_base, enclosing_types)
+                    if resolved_ref:
+                        edges.append(Edge(sid, resolved_ref, "CLASS_REF", start_line(desc)))
             elif desc.type == "method_invocation":
                 _handle_method_invocation(
                     desc,

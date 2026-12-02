@@ -304,3 +304,57 @@ def test_non_py_config_schema_and_native_paths_flag_full_suite_fallback(
     cli_delta = json.loads(capsys.readouterr().out)
     assert cli_delta["full_suite_fallback_required"] is True
     assert cli_delta["summary"]["full_suite_fallback_required"] is True
+
+
+def test_barrel_reexport_impact_selects_exact_test_per_submodule_without_cross_coupling(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "barrel_impact"
+    _write_tree(
+        repo,
+        {
+            "pkg/__init__.py": (
+                "from .alpha import compute\n"
+                "from .beta import helper\n"
+                "from .sub import transform\n"
+            ),
+            "pkg/alpha.py": "def compute() -> int:\n    return 10\n",
+            "pkg/beta.py": "def helper() -> int:\n    return 20\n",
+            "pkg/sub/__init__.py": "from .gamma import _transform as transform\n",
+            "pkg/sub/gamma.py": "def _transform(x: int) -> int:\n    return x * 2\n",
+            "tests/test_alpha.py": (
+                "from pkg import compute\n\n"
+                "def test_alpha_compute() -> None:\n"
+                "    assert compute() == 10\n"
+            ),
+            "tests/test_beta.py": (
+                "from pkg import helper\n\n"
+                "def test_beta_helper() -> None:\n"
+                "    assert helper() == 20\n"
+            ),
+            "tests/test_gamma.py": (
+                "import pkg\n\n"
+                "def test_gamma_transform() -> None:\n"
+                "    assert pkg.transform(3) == 6\n"
+            ),
+        },
+    )
+    db = tmp_path / "barrel.sqlite"
+    with GraphStore(db) as store:
+        store.sync_workspace(repo)
+
+    with GraphStore(db, readonly=True) as store:
+        alpha_imp = query_call_impact(store, "pkg/alpha.py:compute", max_depth=3)
+        assert _unpack_callers(alpha_imp) == [
+            ("tests.test_alpha:test_alpha_compute", 1)
+        ]
+
+        beta_imp = query_call_impact(store, "pkg/beta.py:helper", max_depth=3)
+        assert _unpack_callers(beta_imp) == [
+            ("tests.test_beta:test_beta_helper", 1)
+        ]
+
+        gamma_imp = query_call_impact(store, "pkg/sub/gamma.py:_transform", max_depth=3)
+        assert _unpack_callers(gamma_imp) == [
+            ("tests.test_gamma:test_gamma_transform", 1)
+        ]

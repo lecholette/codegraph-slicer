@@ -447,16 +447,34 @@ def _query_call_impact_in_snapshot(
     while frontier:
         next_frontier = []
         for callee, depth in sorted(frontier):
+            base_mega = {
+                (r["source_id"], int(r["line"])): r["reason"]
+                for r in store.rows(
+                    "SELECT source_id,line,reason FROM diagnostics "
+                    "WHERE target=? AND kind='MEGAMORPHIC_CALL'",
+                    (callee,),
+                )
+            }
             incoming = store.rows(
-                """SELECT e.source_id,e.target_id,e.kind,e.line FROM edges e
-                   JOIN symbols s ON s.symbol_id=e.source_id
+                """SELECT e.source_id,e.target_id,'CALLS' AS kind,e.line,'' AS mega_count
+                   FROM edges e JOIN symbols s ON s.symbol_id=e.source_id
                    WHERE e.target_id=? AND e.kind='CALLS'
                      AND s.kind IN ('function','async_function','method')
-                   ORDER BY e.source_id,e.line""",
-                (callee,),
+                   UNION ALL
+                   SELECT d.source_id,d.target AS target_id,'CALLS' AS kind,d.line,d.reason AS mega_count
+                   FROM diagnostics d JOIN symbols s ON s.symbol_id=d.source_id
+                   WHERE d.target=? AND d.kind='MEGAMORPHIC_SUBTYPE'
+                     AND s.kind IN ('function','async_function','method')
+                   ORDER BY 1,4""",
+                (callee, callee),
             )
             for edge in incoming:
                 caller = edge["source_id"]
+                m_cnt = edge["mega_count"] or base_mega.get((caller, int(edge["line"])), "")
+                if m_cnt:
+                    m_reason = f"megamorphic_dispatch:{caller}->{callee}(count={m_cnt})"
+                    if m_reason not in fallback_reasons:
+                        fallback_reasons.append(m_reason)
                 if caller in visited:
                     continue
                 visited.add(caller)
@@ -482,8 +500,12 @@ def _query_call_impact_in_snapshot(
             """SELECT e.source_id FROM edges e JOIN symbols s
                 ON s.symbol_id=e.source_id WHERE e.target_id=?
                 AND e.kind='CALLS' AND s.kind IN ('function','async_function','method')
-                ORDER BY e.source_id""",
-            (caller,),
+               UNION ALL
+               SELECT d.source_id FROM diagnostics d JOIN symbols s
+                ON s.symbol_id=d.source_id WHERE d.target=?
+                AND d.kind='MEGAMORPHIC_SUBTYPE' AND s.kind IN ('function','async_function','method')
+               ORDER BY 1""",
+            (caller, caller),
         )
         if any(row["source_id"] not in visited for row in possible_callers):
             depth_limit_hit = True

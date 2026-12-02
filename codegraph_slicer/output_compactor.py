@@ -103,16 +103,91 @@ def _is_passed_line(line: str) -> bool:
     return False
 
 
+_JSON_ALERT_STR_RE = re.compile(
+    r"fail|err|violat|block|panic|crash|timeout|timed_out|traceback|assert|exception"
+    r"|\[(?:dm|sm|er|ec|sec)|caused by:",
+    re.IGNORECASE,
+)
+_JSON_ALERT_KEY_RE = re.compile(
+    r"fail|err|violat|block|panic|crash|timeout|timed_out|traceback|assert|exception",
+    re.IGNORECASE,
+)
+_POS_BOOL_KEYS = frozenset(
+    {
+        "passed",
+        "ok",
+        "success",
+        "succeeded",
+        "valid",
+        "clean",
+        "healthy",
+        "is_valid",
+        "is_ok",
+        "is_clean",
+    }
+)
+_EXIT_CODE_KEYS = frozenset(
+    {
+        "exit_code",
+        "exitcode",
+        "returncode",
+        "return_code",
+        "rc",
+        "code",
+        "signal",
+        "errno",
+    }
+)
+_HTTP_STATUS_KEYS = frozenset(
+    {"status_code", "statuscode", "http_status", "http_code"}
+)
+_ERROR_COUNT_KEYS = frozenset(
+    {
+        "errors",
+        "error_count",
+        "failures",
+        "failure_count",
+        "failed_count",
+        "violations",
+        "violation_count",
+        "panics",
+        "crashes",
+        "timeouts",
+    }
+)
+
+
 def _contains_protected_marker(val: Any) -> bool:
-    if isinstance(val, str):
-        return _is_protected_line(val)
-    if isinstance(val, list):
+    t = type(val)
+    if t is str:
+        if not val:
+            return False
+        return _JSON_ALERT_STR_RE.search(val) is not None or _is_protected_line(val)
+    if t is list:
         return any(_contains_protected_marker(x) for x in val)
-    if isinstance(val, dict):
-        return any(
-            _contains_protected_marker(k) or _contains_protected_marker(v)
-            for k, v in val.items()
-        )
+    if t is dict:
+        for k, v in val.items():
+            k_str = str(k)
+            k_low = k_str.lower()
+            vt = type(v)
+            if vt is bool:
+                if v is False and k_low in _POS_BOOL_KEYS:
+                    return True
+                if v is True and _JSON_ALERT_KEY_RE.search(k_low) is not None:
+                    return True
+            elif vt is int:
+                if k_low in _EXIT_CODE_KEYS and v != 0:
+                    return True
+                if k_low in _HTTP_STATUS_KEYS and (v >= 400 or v < 100):
+                    return True
+                if k_low in _ERROR_COUNT_KEYS and v > 0:
+                    return True
+            elif vt in (list, dict):
+                if v and _JSON_ALERT_KEY_RE.search(k_low) is not None:
+                    return True
+            if _is_protected_line(k_str) or _contains_protected_marker(v):
+                return True
+        return False
     return False
 
 
@@ -157,9 +232,7 @@ def _homogeneous_schema(arr: list[Any]) -> dict[str, str] | str | None:
     return None
 
 
-def _compact_json_value(
-    val: Any, max_array_exemplars: int, *, check_alerts: bool = True
-) -> tuple[Any, bool]:
+def _compact_json_value(val: Any, max_array_exemplars: int) -> tuple[Any, bool]:
     if type(val) is list:
         if len(val) > max_array_exemplars * 2:
             schema = _homogeneous_schema(val)
@@ -168,19 +241,15 @@ def _compact_json_value(
                 tail_raw = val[len(val) - max_array_exemplars :] if max_array_exemplars > 0 else []
                 mid_end = len(val) - max_array_exemplars if max_array_exemplars > 0 else len(val)
                 middle = val[max_array_exemplars:mid_end]
-                alerts = (
-                    [item for item in middle if _contains_protected_marker(item)]
-                    if check_alerts
-                    else []
-                )
+                alerts = [item for item in middle if _contains_protected_marker(item)]
                 omitted_count = len(middle) - len(alerts)
                 if omitted_count > 0:
                     head_comp = [
-                        _compact_json_value(x, max_array_exemplars, check_alerts=check_alerts)[0]
+                        _compact_json_value(x, max_array_exemplars)[0]
                         for x in head_raw
                     ]
                     tail_comp = [
-                        _compact_json_value(x, max_array_exemplars, check_alerts=check_alerts)[0]
+                        _compact_json_value(x, max_array_exemplars)[0]
                         for x in tail_raw
                     ]
                     summary_body: dict[str, Any] = {
@@ -196,9 +265,7 @@ def _compact_json_value(
         changed_any = False
         out_list = []
         for item in val:
-            c_item, c_flag = _compact_json_value(
-                item, max_array_exemplars, check_alerts=check_alerts
-            )
+            c_item, c_flag = _compact_json_value(item, max_array_exemplars)
             out_list.append(c_item)
             if c_flag:
                 changed_any = True
@@ -208,9 +275,7 @@ def _compact_json_value(
         changed_dict = False
         out_dict: dict[str, Any] = {}
         for k, v in val.items():
-            c_val, c_flag = _compact_json_value(
-                v, max_array_exemplars, check_alerts=check_alerts
-            )
+            c_val, c_flag = _compact_json_value(v, max_array_exemplars)
             out_dict[k] = c_val
             if c_flag:
                 changed_dict = True
@@ -232,10 +297,7 @@ def _try_compact_json_line(line: str, max_array_exemplars: int) -> str | None:
         parsed = json.loads(stripped)
     except ValueError:
         return None
-    has_prot = _FAST_PROTECTED_RE.search(stripped) is not None
-    compacted_obj, changed = _compact_json_value(
-        parsed, max_array_exemplars, check_alerts=has_prot
-    )
+    compacted_obj, changed = _compact_json_value(parsed, max_array_exemplars)
     if not changed:
         return None
     return json.dumps(compacted_obj, ensure_ascii=False, separators=(",", ":"))
@@ -318,10 +380,7 @@ def compact_tool_output(
         except ValueError:
             whole_parsed = None
         if whole_parsed is not None:
-            has_prot_whole = _FAST_PROTECTED_RE.search(stripped_whole) is not None
-            c_obj, changed = _compact_json_value(
-                whole_parsed, max_array_exemplars, check_alerts=has_prot_whole
-            )
+            c_obj, changed = _compact_json_value(whole_parsed, max_array_exemplars)
             if changed:
                 compacted = json.dumps(c_obj, ensure_ascii=False, separators=(",", ":")) + (
                     "\n" if trailing_nl else ""
@@ -451,6 +510,7 @@ def compact_tool_output(
     if canonicalize_kv:
         compacted = canonicalize_kv_prefix_text(compacted)
 
+    was_compacted = compacted != text
     if cas_dir is not None and was_compacted:
         sha_hex = hashlib.sha256(raw_bytes).hexdigest()
         _persist_cas_blob(Path(cas_dir), sha_hex, raw_bytes)

@@ -1207,6 +1207,8 @@ class GraphStore:
             "MODULE_SIDE_EFFECT",
             "PURE_BARREL_INIT",
             "INSTANTIATES",
+            "CLASS_REF",
+            "CLASS_DECORATED",
         )
         self.db.execute("DELETE FROM edges")
         self.db.execute("DELETE FROM diagnostics")
@@ -1592,19 +1594,28 @@ class GraphStore:
                 "SELECT symbol_id,file_path FROM symbols WHERE kind IN ('class','interface')"
             )
         }
-        prod_instantiated: set[str] = set()
-        test_instantiated: set[str] = set()
+        prod_live_classes: set[str] = set()
+        test_live_classes: set[str] = set()
         if resolve is not None and rewrite_target is not None and file_lang is not None:
             for r in self.db.execute(
-                "SELECT source_file,target_id FROM raw_edges WHERE kind='INSTANTIATES'"
+                "SELECT source_file,source_id,target_id,kind FROM raw_edges "
+                "WHERE kind IN ('INSTANTIATES','CLASS_REF','CLASS_DECORATED')"
             ):
-                lg = file_lang.get(r["source_file"], "py")
-                inst_sid = resolve(rewrite_target(r["target_id"], lg))
+                rk = r["kind"]
+                if rk == "CLASS_DECORATED":
+                    inst_sid = r["source_id"]
+                else:
+                    lg = file_lang.get(r["source_file"], "py")
+                    inst_sid = resolve(rewrite_target(r["target_id"], lg))
                 if inst_sid in symbols and symbols[inst_sid] == "class":
+                    if rk == "CLASS_REF":
+                        src_id = r["source_id"]
+                        if src_id == inst_sid or src_id.startswith(inst_sid + "."):
+                            continue
                     if is_test_file(r["source_file"]):
-                        test_instantiated.add(inst_sid)
+                        test_live_classes.add(inst_sid)
                     else:
-                        prod_instantiated.add(inst_sid)
+                        prod_live_classes.add(inst_sid)
 
         overload_siblings: dict[str, list[str]] = defaultdict(list)
         for sid in symbols:
@@ -1626,11 +1637,11 @@ class GraphStore:
                     c
                     for c in raw_impls
                     if not (
-                        (is_test_file(sym_files.get(c, "")) and c not in prod_instantiated)
-                        or (c in test_instantiated and c not in prod_instantiated)
+                        (is_test_file(sym_files.get(c, "")) and c not in prod_live_classes)
+                        or (c in test_live_classes and c not in prod_live_classes)
                     )
                 ]
-                prod_live = [c for c in non_test_impls if c in prod_instantiated]
+                prod_live = [c for c in non_test_impls if c in prod_live_classes]
                 eligible_impls = prod_live if prod_live else non_test_impls
             resolved = sorted(
                 dict.fromkeys(
@@ -1642,6 +1653,7 @@ class GraphStore:
             if not resolved:
                 continue
             if len(resolved) > cap:
+                count_str = str(len(resolved))
                 mega_diag_rows.append(
                     (
                         row["source_file"],
@@ -1649,9 +1661,21 @@ class GraphStore:
                         row["target_id"],
                         "MEGAMORPHIC_CALL",
                         row["line"],
-                        str(len(resolved)),
+                        count_str,
                     )
                 )
+                for ov_mt in resolved[cap:]:
+                    for ov_tgt in (ov_mt, *overload_siblings.get(ov_mt, ())):
+                        mega_diag_rows.append(
+                            (
+                                row["source_file"],
+                                row["source_id"],
+                                ov_tgt,
+                                "MEGAMORPHIC_SUBTYPE",
+                                row["line"],
+                                count_str,
+                            )
+                        )
                 selected_targets = resolved[:cap]
             else:
                 selected_targets = resolved
@@ -1710,9 +1734,14 @@ class GraphStore:
             pure_barrels(node) AS (
                 SELECT DISTINCT source_id FROM raw_edges WHERE kind='PURE_BARREL_INIT'
             ),
+            all_edges(source_id, target_id, kind) AS (
+                SELECT source_id, target_id, kind FROM edges
+                UNION ALL
+                SELECT source_id, target, 'CALLS' FROM diagnostics WHERE kind='MEGAMORPHIC_SUBTYPE'
+            ),
             upstream(node) AS (
                 SELECT ?
-                UNION SELECT e.source_id FROM edges e JOIN upstream u ON e.target_id=u.node
+                UNION SELECT e.source_id FROM all_edges e JOIN upstream u ON e.target_id=u.node
                     WHERE e.kind='TESTS'
                        OR (
                            e.kind='IMPORTS'

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from codegraph_slicer.slicer import slice_context
+from codegraph_slicer.slicer import query_call_impact, slice_context
 from codegraph_slicer.store import GraphStore, sync_atomically
 
 
@@ -349,3 +349,167 @@ def test_megamorphic_dispatch_cap_bounds_fanout_and_emits_contract_marker(
         assert "@megamorphic_dispatch_unbounded(count=20)" in "\n".join(
             e["text"] for e in sliced3["sections"]["downstream_dependencies"]
         )
+
+
+def test_b2_rta_retains_dict_registered_factory_and_di_decorated_prod_subtypes(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "rta_registry_di"
+    _write_tree(
+        repo,
+        {
+            "pkg/__init__.py": "",
+            "pkg/di.py": (
+                "def service_component(cls):\n"
+                "    return cls\n"
+            ),
+            "pkg/backends.py": (
+                "from abc import ABC, abstractmethod\n"
+                "from pkg.di import service_component\n\n"
+                "class Backend(ABC):\n"
+                "    @abstractmethod\n"
+                "    def send(self, payload: str) -> None:\n"
+                "        ...\n\n"
+                "class ProdA(Backend):\n"
+                "    def send(self, payload: str) -> None:\n"
+                "        if not payload:\n"
+                '            raise ValueError("prod_a_empty")\n\n'
+                "class ProdB(Backend):\n"
+                "    def send(self, payload: str) -> None:\n"
+                "        if payload == 'bad':\n"
+                '            raise KeyError("prod_b_bad_key")\n\n'
+                "@service_component\n"
+                "class ProdDecorated(Backend):\n"
+                "    def send(self, payload: str) -> None:\n"
+                "        if payload == 'timeout':\n"
+                '            raise TimeoutError("prod_decorated_timeout")\n\n'
+                "class DeadUnreferencedBackend(Backend):\n"
+                "    def __init__(self) -> None:\n"
+                "        self._endpoint = 'unused'\n"
+                "    def send(self, payload: str) -> None:\n"
+                "        _ = self._endpoint\n"
+                '        raise RuntimeError("dead_unreferenced_error")\n'
+            ),
+            "pkg/runner.py": (
+                "from pkg.backends import Backend, ProdA, ProdB\n\n"
+                "HANDLERS = {'b': ProdB}\n\n"
+                "def make_backend(kind: str) -> Backend:\n"
+                "    if kind in HANDLERS:\n"
+                "        cls = HANDLERS[kind]\n"
+                "        return cls()\n"
+                "    return ProdA()\n\n"
+                "def dispatch_send(backend: Backend, payload: str) -> None:\n"
+                '    """Dispatch payload to active production backend."""\n'
+                "    msg = payload.strip()\n"
+                "    backend.send(msg)\n\n"
+                "def run_api(backend: Backend, payload: str) -> None:\n"
+                "    dispatch_send(backend, payload)\n"
+            ),
+            "tests/test_runner.py": (
+                "from pkg.backends import Backend\n"
+                "from pkg.runner import dispatch_send\n\n"
+                "class FakeTestBackend(Backend):\n"
+                "    def send(self, payload: str) -> None:\n"
+                '        raise ConnectionError("fake_test_only")\n\n'
+                "def test_fake() -> None:\n"
+                "    dispatch_send(FakeTestBackend(), 'x')\n"
+            ),
+        },
+    )
+    db_path = tmp_path / "registry.sqlite"
+    sync_atomically(db_path, lambda s: s.sync_workspace(repo))
+
+    with GraphStore(db_path, readonly=True) as store:
+        targets = {
+            r["target_id"]
+            for r in store.rows(
+                "SELECT target_id FROM edges WHERE source_id=? AND kind='CALLS'",
+                ("pkg.runner:dispatch_send",),
+            )
+        }
+        assert targets == {
+            "pkg.backends:Backend.send",
+            "pkg.backends:ProdA.send",
+            "pkg.backends:ProdB.send",
+            "pkg.backends:ProdDecorated.send",
+        }
+
+        sliced = slice_context(
+            store, ["pkg.runner:run_api"], max_tokens=8000, contracts=True
+        )
+        dep_text = "\n".join(
+            e["text"] for e in sliced["sections"]["downstream_dependencies"]
+        )
+        assert 'ValueError("prod_a_empty") [via send]' in dep_text
+        assert 'KeyError("prod_b_bad_key") [via send]' in dep_text
+        assert 'TimeoutError("prod_decorated_timeout") [via send]' in dep_text
+        assert "dead_unreferenced_error" not in dep_text
+        assert "fake_test_only" not in dep_text
+
+
+def test_b2_megamorphic_impact_traverses_17th_plus_subtype_and_flags_fallback(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "mega_impact"
+    subclasses = "\n".join(
+        f"class Handler{i:02d}(EventHandler):\n"
+        f"    def handle(self, ev: str) -> None:\n"
+        f"        if not ev:\n"
+        f'            raise ValueError("err_{i:02d}")\n'
+        for i in range(20)
+    )
+    instantiations = "\n".join(f"        Handler{i:02d}()," for i in range(20))
+    _write_tree(
+        repo,
+        {
+            "pkg/__init__.py": "",
+            "pkg/handlers.py": (
+                "from abc import ABC, abstractmethod\n\n"
+                "class EventHandler(ABC):\n"
+                "    @abstractmethod\n"
+                "    def handle(self, ev: str) -> None:\n"
+                "        ...\n\n"
+                f"{subclasses}"
+            ),
+            "pkg/boot.py": (
+                "from pkg.handlers import (\n"
+                + ",\n".join(f"    Handler{i:02d}" for i in range(20))
+                + ",\n)\n\n"
+                "def build_all() -> list:\n"
+                f"    return [\n{instantiations}\n    ]\n"
+            ),
+            "pkg/dispatcher.py": (
+                "from pkg.handlers import EventHandler\n\n"
+                "def dispatch_one(handler: EventHandler, ev: str) -> None:\n"
+                "    handler.handle(ev)\n\n"
+                "def entrypoint(handler: EventHandler, ev: str) -> None:\n"
+                "    dispatch_one(handler, ev)\n"
+            ),
+            "tests/test_dispatch.py": (
+                "from pkg.boot import build_all\n"
+                "from pkg.dispatcher import entrypoint\n\n"
+                "def test_all_handlers() -> None:\n"
+                "    for h in build_all():\n"
+                '        entrypoint(h, "ok")\n'
+            ),
+        },
+    )
+    db_path = tmp_path / "mega_impact.sqlite"
+    sync_atomically(db_path, lambda s: s.sync_workspace(repo))
+
+    with GraphStore(db_path, readonly=True) as store:
+        imp19 = query_call_impact(
+            store, "pkg.handlers:Handler19.handle", max_depth=4
+        )
+        raw_callers = imp19["callers"]
+        if isinstance(raw_callers, dict):
+            caller_rows = [
+                dict(zip(raw_callers["columns"], r)) for r in raw_callers["rows"]
+            ]
+        else:
+            caller_rows = raw_callers
+        caller_syms = [r["symbol"] for r in caller_rows]
+        assert "pkg.dispatcher:dispatch_one" in caller_syms
+        assert "pkg.dispatcher:entrypoint" in caller_syms
+        assert "tests.test_dispatch:test_all_handlers" in caller_syms
+        assert imp19["full_suite_fallback_required"] is True

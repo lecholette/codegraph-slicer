@@ -92,6 +92,9 @@ NON_CALLBACK_EXTERNAL_BASES = frozenset(
         "IntFlag",
     }
 )
+_PASSIVE_PY_CLASS_DECORATORS = frozenset(
+    {"dataclass", "final", "runtime_checkable", "total_ordering", "unique"}
+)
 _TS_JS_TEST_SUFFIXES = tuple(
     f"{tag}{ext}" for tag in (".test", ".spec") for ext in TS_JS_EXTENSIONS
 )
@@ -945,6 +948,17 @@ def extract_file(
                                 getattr(fparam, "lineno", node.lineno),
                             )
                         )
+            else:
+                for dec in node.decorator_list:
+                    dec_t = dec.func if isinstance(dec, ast.Call) else dec
+                    dec_leaf = (
+                        dec_t.id
+                        if isinstance(dec_t, ast.Name)
+                        else (dec_t.attr if isinstance(dec_t, ast.Attribute) else "")
+                    )
+                    if dec_leaf not in _PASSIVE_PY_CLASS_DECORATORS:
+                        edges.append(Edge(sid, sid, "CLASS_DECORATED", node.lineno))
+                        break
             for decorator in node.decorator_list:
                 self.visit(decorator)
             scope.append(node.name)
@@ -1265,6 +1279,44 @@ def extract_file(
             ):
                 emit(node.value, "IMPORTS", node.lineno)
 
+        def visit_If(self, node: ast.If):
+            nonlocal type_checking_depth
+            is_tc = (
+                isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING"
+            ) or (
+                isinstance(node.test, ast.Attribute) and node.test.attr == "TYPE_CHECKING"
+            )
+            self.visit(node.test)
+            if is_tc:
+                type_checking_depth += 1
+            try:
+                for s in node.body:
+                    self.visit(s)
+            finally:
+                if is_tc:
+                    type_checking_depth -= 1
+            for s in node.orelse:
+                self.visit(s)
+
+        def visit_Name(self, node: ast.Name):
+            if (
+                type_checking_depth == 0
+                and isinstance(node.ctx, ast.Load)
+                and node.id not in {"self", "cls"}
+                and node.id not in _PY_BUILTINS
+            ):
+                ref = reference(node)
+                if not ref.startswith(("?", "__builtin__:")) and ref not in local_function_sids:
+                    edges.append(Edge(owner(), ref, "CLASS_REF", node.lineno))
+
+        def visit_Attribute(self, node: ast.Attribute):
+            if type_checking_depth == 0 and isinstance(node.ctx, ast.Load):
+                ref = reference(node)
+                if not ref.startswith(("?", "__builtin__:")) and ref not in local_function_sids:
+                    edges.append(Edge(owner(), ref, "CLASS_REF", node.lineno))
+            self.generic_visit(node)
+
+    type_checking_depth = 0
     frames.append(bindings(tree.body))
     # A function or class body that declares `global Name` and binds it makes the module name unknown.
     for node in ast.walk(tree):

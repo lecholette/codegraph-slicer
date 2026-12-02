@@ -104,15 +104,15 @@ def test_canonicalize_kv_prefix_text_normalizes_volatile_tokens_preserving_asser
     )
     c1 = canonicalize_kv_prefix_text(run1)
     c2 = canonicalize_kv_prefix_text(run2)
-    assert c1 == c2
-    assert "/tmp/pytest-<RUN>/test_worker0" in c1
-    assert "in <DUR>s" in c1
-    assert "0x<ADDR>" in c1
-    assert "E       assert mask == 0xdeadbeef01" in c1
-    assert (
-        hashlib.sha256(c1.encode("utf-8")).hexdigest()
-        == hashlib.sha256(c2.encode("utf-8")).hexdigest()
+    expected_canonical = (
+        "rootdir: /tmp/pytest-<RUN>/test_worker0\n"
+        "started at <ISO_TS>\n"
+        "fixture=<Connection object at 0x<ADDR>>\n"
+        "E       assert mask == 0xdeadbeef01\n"
+        "============================== 14 passed in <DUR>s ==============================\n"
     )
+    assert c1 == expected_canonical
+    assert c2 == expected_canonical
 
 
 def test_cas_roundtrip_and_tamper_fail_closed_and_cli_compact_output(
@@ -220,3 +220,62 @@ def test_64kb_synthetic_pytest_and_json_compaction_ratio_and_invariants(
         (expected_sha, str(len(raw_bytes)))
     ]
     assert restore_tool_output(cas_dir, expected_sha).encode("utf-8") == raw_bytes
+
+
+def test_b1_json_array_retains_lowercase_boolean_and_nonzero_exit_failures() -> None:
+    opus_items = [
+        {"name": "t10", "status": "failed", "exit_code": 1}
+        if i == 10
+        else {"name": f"t{i}", "status": "passed", "exit_code": 0}
+        for i in range(20)
+    ]
+    compacted = compact_tool_output(json.dumps(opus_items), cas_dir=None, max_array_exemplars=3)
+    summary = json.loads(compacted)["__compacted_array__"]
+    assert summary["total_count"] == 20
+    assert summary["omitted_count"] == 13
+    assert summary["preserved_diagnostics"] == [
+        {"name": "t10", "status": "failed", "exit_code": 1}
+    ]
+
+    bool_and_http_items = [
+        {"id": 8, "passed": False, "timed_out": False, "status_code": 200}
+        if i == 8
+        else {"id": 11, "passed": True, "timed_out": True, "status_code": 200}
+        if i == 11
+        else {"id": 14, "passed": True, "timed_out": False, "status_code": 503}
+        if i == 14
+        else {"id": i, "passed": True, "timed_out": False, "status_code": 200}
+        for i in range(20)
+    ]
+    compacted_flags = compact_tool_output(
+        json.dumps(bool_and_http_items), cas_dir=None, max_array_exemplars=3
+    )
+    flags_summary = json.loads(compacted_flags)["__compacted_array__"]
+    assert flags_summary["omitted_count"] == 11
+    assert flags_summary["preserved_diagnostics"] == [
+        {"id": 8, "passed": False, "timed_out": False, "status_code": 200},
+        {"id": 11, "passed": True, "timed_out": True, "status_code": 200},
+        {"id": 14, "passed": True, "timed_out": False, "status_code": 503},
+    ]
+
+
+def test_b1_canonicalize_kv_without_structural_collapse_persists_cas_blob(
+    tmp_path: Path,
+) -> None:
+    cas_dir = tmp_path / "kv_only_cas"
+    raw_text = (
+        "rootdir: /tmp/pytest-of-alice/pytest-77/test_only0\n"
+        "============================== 2 passed in 0.42s ==============================\n"
+    )
+    raw_bytes = raw_text.encode("utf-8")
+    expected_sha = hashlib.sha256(raw_bytes).hexdigest()
+
+    compacted = compact_tool_output(
+        raw_bytes, cas_dir=cas_dir, max_pass_exemplars=3, canonicalize_kv=True
+    )
+    assert "/tmp/pytest-<RUN>/test_only0" in compacted
+    assert "2 passed in <DUR>s" in compacted
+    assert re.findall(r"\[cas_sha256=([0-9a-f]{64}) bytes=(\d+)\]", compacted) == [
+        (expected_sha, str(len(raw_bytes)))
+    ]
+    assert restore_tool_output(cas_dir, expected_sha) == raw_text
