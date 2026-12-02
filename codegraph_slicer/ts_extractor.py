@@ -1275,6 +1275,9 @@ def extract_typescript_file(
                         emit(owner_sid, target_cls, "CALLS", start_line(desc))
                         if not target_cls.startswith("?"):
                             emit(owner_sid, target_cls, "USES_TYPE", start_line(desc))
+                            edges.append(
+                                Edge(owner_sid, target_cls, "INSTANTIATES", start_line(desc))
+                            )
                 targs = child_of_type(desc, "type_arguments")
                 emit_type_uses(owner_sid, targs, tparams)
             elif desc.type in {"jsx_opening_element", "jsx_self_closing_element"}:
@@ -1298,6 +1301,17 @@ def extract_typescript_file(
                     superclass_target,
                     tparams,
                 )
+            elif desc.type == "identifier":
+                id_name = node_text(data, desc)
+                if (
+                    id_name not in local_types
+                    and id_name not in _TS_BUILTINS
+                    and id_name not in _TS_GLOBAL_FUNCTIONS
+                    and (id_name in bindings or id_name[:1].isupper())
+                ):
+                    ref_target = resolve_ref(id_name, local_types)
+                    if not ref_target.startswith("?"):
+                        edges.append(Edge(owner_sid, ref_target, "CLASS_REF", start_line(desc)))
 
     def _handle_ts_call(
         call_node,
@@ -1563,6 +1577,10 @@ def extract_typescript_file(
         )
         if node.type in {"interface_declaration", "abstract_class_declaration"}:
             edges.append(Edge(sid, "*", "ABC_METHOD", 0))
+        elif child_of_type(node, "decorator") is not None or (
+            outer_node is not None and child_of_type(outer_node, "decorator") is not None
+        ):
+            edges.append(Edge(sid, sid, "CLASS_DECORATED", s_line))
         tparams = _type_params_set(node)
         superclass_target: str | None = None
 

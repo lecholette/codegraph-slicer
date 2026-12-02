@@ -18,6 +18,7 @@ from time import monotonic
 from urllib.parse import quote
 from .ast_extractor import (
     MODULE_END,
+    NON_CALLBACK_EXTERNAL_BASES,
     SUPPORTED_EXTENSIONS,
     TS_JS_EXTENSIONS,
     CodeGraphError,
@@ -28,13 +29,16 @@ from .ast_extractor import (
     compute_c3_mro,
     detect_layout,
     extract_file,
+    is_fallback_config_or_native_path,
     is_supported_source_path,
+    is_test_file,
     is_test_path,
     module_name,
     plain_target,
     valid_path,
 )
 
+DEFAULT_MAX_SUBTYPE_FANOUT = 16
 _RAW_SOURCE_EXTS = tuple(ext.encode("ascii") for ext in SUPPORTED_EXTENSIONS)
 _RAW_EXCLUDED_EXTS = (b".d.ts", b".min.js", b".bundle.js", b".min.mjs", b".min.cjs")
 _BATCH_SIZE = 200
@@ -296,6 +300,42 @@ def _iter_workspace_files(
     return sorted(found)
 
 
+def _iter_fallback_workspace_files(
+    root: Path, scopes: tuple[str, ...] = (), *, include_hidden: bool = False
+) -> dict[str, str]:
+    fallback: dict[str, str] = {}
+    roots = [root / s for s in scopes] if scopes else [root]
+    for base in roots:
+        if base.is_file() and not base.is_symlink():
+            rel = base.relative_to(root).as_posix()
+            if is_fallback_config_or_native_path(rel):
+                fallback[rel] = "sha256:" + hashlib.sha256(base.read_bytes()).hexdigest()
+            continue
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if d not in _SKIP_DIRS and (include_hidden or not d.startswith("."))
+            ]
+            for fname in filenames:
+                if not include_hidden and fname.startswith("."):
+                    continue
+                if not is_fallback_config_or_native_path(fname):
+                    continue
+                fpath = Path(dirpath) / fname
+                if fpath.is_symlink():
+                    continue
+                rel_p = fpath.relative_to(root)
+                if _should_skip_rel_path(rel_p.parts, include_hidden):
+                    continue
+                fallback[rel_p.as_posix()] = (
+                    "sha256:" + hashlib.sha256(fpath.read_bytes()).hexdigest()
+                )
+    return fallback
+
+
 def _read_ts_or_js_config(root: Path) -> bytes:
     from .ts_extractor import parse_tsconfig_paths
 
@@ -411,7 +451,20 @@ def sync_atomically(path, run):
 
 
 class GraphStore:
-    def __init__(self, path, *, readonly=False):
+    def __init__(
+        self,
+        path,
+        *,
+        readonly=False,
+        max_subtype_fanout: int = DEFAULT_MAX_SUBTYPE_FANOUT,
+    ):
+        if (
+            not isinstance(max_subtype_fanout, int)
+            or isinstance(max_subtype_fanout, bool)
+            or max_subtype_fanout < 1
+        ):
+            raise CodeGraphError("max_subtype_fanout must be a positive integer")
+        self.max_subtype_fanout = max_subtype_fanout
         if readonly:
             if not Path(path).exists() and _sync_running(Path(path).resolve()):
                 raise CodeGraphError(
@@ -511,6 +564,9 @@ class GraphStore:
             data = path.read_bytes()
             files[name] = ("sha256:" + hashlib.sha256(data).hexdigest(), path)
         tsconfig_bytes = _read_ts_or_js_config(root)
+        fallback_files = _iter_fallback_workspace_files(
+            root, scopes, include_hidden=include_hidden
+        )
         return self._sync(
             files,
             loader=lambda p: p.read_bytes(),
@@ -520,6 +576,7 @@ class GraphStore:
             include_hidden=include_hidden,
             skip_unparseable=skip_unparseable,
             scopes=scopes,
+            fallback_files=fallback_files,
         )
 
     def sync_git_tree(
@@ -558,6 +615,7 @@ class GraphStore:
         scopes = _normalize_scopes(scope)
         rev = git("rev-parse", "--verify", revision + "^{commit}").decode().strip()
         files = {}
+        fallback_files: dict[str, str] = {}
         tsconfig_oid = None
         jsconfig_oid = None
         for entry in git("ls-tree", "-r", "-z", rev).split(b"\0"):
@@ -565,6 +623,15 @@ class GraphStore:
                 continue
             meta, raw_path = entry.split(b"\t", 1)
             mode, typ, oid = meta.split()
+            if typ == b"blob":
+                raw_text = raw_path.decode("utf8", "ignore")
+                if (
+                    raw_text
+                    and is_fallback_config_or_native_path(raw_text)
+                    and not _should_skip_rel_path(PurePosixPath(raw_text).parts, include_hidden)
+                    and _in_scopes(raw_text, scopes)
+                ):
+                    fallback_files[raw_text] = "git:" + oid.decode("ascii")
             if raw_path == b"tsconfig.json" and typ == b"blob":
                 tsconfig_oid = oid.decode("ascii")
                 continue
@@ -594,6 +661,7 @@ class GraphStore:
             include_hidden=include_hidden,
             skip_unparseable=skip_unparseable,
             scopes=scopes,
+            fallback_files=fallback_files,
         )
 
     def _sync(
@@ -608,6 +676,7 @@ class GraphStore:
         include_hidden=False,
         skip_unparseable=False,
         scopes=(),
+        fallback_files: dict[str, str] | None = None,
     ):
         started = monotonic()
         base_digest = hashlib.sha256()
@@ -622,7 +691,9 @@ class GraphStore:
             if source_path.exists():
                 base_digest.update(source_path.read_bytes())
                 base_digest.update(b"\0")
-        base_digest.update(f"{sys.version_info.major}.{sys.version_info.minor}".encode())
+        base_digest.update(
+            f"{sys.version_info.major}.{sys.version_info.minor}\0fanout:{self.max_subtype_fanout}".encode()
+        )
         for pkg_name in (
             "tree-sitter",
             "tree-sitter-java",
@@ -824,6 +895,7 @@ class GraphStore:
                 ("tsconfig_sha", tsconfig_sha),
                 ("skipped_files", json.dumps(skipped, sort_keys=True)),
                 ("scopes", json.dumps(list(scopes))),
+                ("fallback_files", json.dumps(fallback_files or {}, sort_keys=True)),
             ):
                 self.db.execute(
                     "INSERT INTO metadata(key,value) VALUES(?,?) "
@@ -1130,6 +1202,13 @@ class GraphStore:
             "METHOD_ARITY",
             "ABC_METHOD",
             "DEFERRED_CALL",
+            "PYTEST_FIXTURE",
+            "PYTEST_FIXTURE_PARAM",
+            "MODULE_SIDE_EFFECT",
+            "PURE_BARREL_INIT",
+            "INSTANTIATES",
+            "CLASS_REF",
+            "CLASS_DECORATED",
         )
         self.db.execute("DELETE FROM edges")
         self.db.execute("DELETE FROM diagnostics")
@@ -1161,6 +1240,7 @@ class GraphStore:
                 "INSERT OR IGNORE INTO edges VALUES(?,?,?,?,?)",
                 resolved_edge_rows,
             )
+        self._resolve_pytest_fixtures(aliases, resolve)
         self._resolve_cross_file_calls(
             symbols, file_lang, _rewrite_lang_target, resolve, unresolved_rows
         )
@@ -1337,7 +1417,113 @@ class GraphStore:
         if diag_buf:
             self.db.executemany("INSERT INTO diagnostics VALUES(?,?,?,?,?,?)", diag_buf)
 
-        self._fanout_subtype_calls(symbols, class_bases, mro_method)
+        self._fanout_subtype_calls(
+            symbols, class_bases, mro_method, file_lang, rewrite_target, resolve
+        )
+
+    def _resolve_pytest_fixtures(self, aliases: dict[str, str], resolve) -> None:
+        fixture_rows = self.db.execute(
+            "SELECT source_file,source_id,target_id FROM raw_edges "
+            "WHERE kind='PYTEST_FIXTURE' ORDER BY source_file,line,source_id"
+        ).fetchall()
+        if not fixture_rows:
+            return
+        param_rows = self.db.execute(
+            "SELECT source_file,source_id,target_id,line FROM raw_edges "
+            "WHERE kind='PYTEST_FIXTURE_PARAM' ORDER BY source_file,source_id,line"
+        ).fetchall()
+        if not param_rows:
+            return
+
+        all_fixture_sids: dict[str, str] = {}
+        file_fixtures: dict[tuple[str, str], str] = {}
+        class_fixtures: dict[tuple[str, str], str] = {}
+        mod_fixtures: dict[tuple[str, str], str] = {}
+        conftest_fixtures: dict[str, dict[str, str]] = defaultdict(dict)
+
+        for r in fixture_rows:
+            sfile = r["source_file"]
+            sid = r["source_id"]
+            fname = r["target_id"]
+            all_fixture_sids[sid] = fname
+            mod_part, _, qual_part = sid.partition(":")
+            if "." in qual_part:
+                cls_sid = f"{mod_part}:{qual_part.rpartition('.')[0]}"
+                class_fixtures[(cls_sid, fname)] = sid
+            else:
+                file_fixtures[(sfile, fname)] = sid
+                mod_fixtures[(mod_part, fname)] = sid
+                if sfile == "conftest.py" or sfile.endswith("/conftest.py"):
+                    cdir = "" if sfile == "conftest.py" else sfile[: -len("/conftest.py")]
+                    conftest_fixtures[cdir][fname] = sid
+
+        imported_mods: dict[str, list[str]] = defaultdict(list)
+        for r in self.db.execute(
+            "SELECT source_file,target_id FROM edges WHERE kind='IMPORTS' AND target_id LIKE '%:'"
+        ):
+            tmod = r["target_id"][:-1]
+            if tmod not in imported_mods[r["source_file"]]:
+                imported_mods[r["source_file"]].append(tmod)
+
+        fixture_edge_buf: list[tuple[str, str, str, str, int]] = []
+        for r in param_rows:
+            sfile = r["source_file"]
+            sid = r["source_id"]
+            pname = r["target_id"]
+            line = r["line"]
+            smod, _, squal = sid.partition(":")
+            matched_sid: str | None = None
+
+            if "." in squal:
+                cls_sid = f"{smod}:{squal.rpartition('.')[0]}"
+                cand = class_fixtures.get((cls_sid, pname))
+                if cand and cand != sid:
+                    matched_sid = cand
+
+            if matched_sid is None:
+                cand = file_fixtures.get((sfile, pname))
+                if cand and cand != sid:
+                    matched_sid = cand
+
+            if matched_sid is None:
+                alias_target = aliases.get(f"{smod}.{pname}")
+                if alias_target:
+                    resolved_sym = resolve(alias_target)
+                    if resolved_sym in all_fixture_sids and resolved_sym != sid:
+                        matched_sid = resolved_sym
+                    elif resolved_sym and resolved_sym.endswith(":"):
+                        cand = mod_fixtures.get((resolved_sym[:-1], pname))
+                        if cand and cand != sid:
+                            matched_sid = cand
+
+            if matched_sid is None:
+                for imp_mod in imported_mods.get(sfile, ()):
+                    cand = mod_fixtures.get((imp_mod, pname))
+                    if cand and cand != sid:
+                        matched_sid = cand
+                        break
+
+            if matched_sid is None and conftest_fixtures:
+                rel_dir = "" if "/" not in sfile else sfile.rsplit("/", 1)[0]
+                anc_dirs: list[str] = []
+                cur = rel_dir
+                while cur:
+                    anc_dirs.append(cur)
+                    cur = "" if "/" not in cur else cur.rsplit("/", 1)[0]
+                anc_dirs.append("")
+                for cdir in anc_dirs:
+                    cand = conftest_fixtures.get(cdir, {}).get(pname)
+                    if cand and cand != sid:
+                        matched_sid = cand
+                        break
+
+            if matched_sid is not None:
+                self._emit_resolved_call(sfile, sid, matched_sid, line, fixture_edge_buf)
+
+        if fixture_edge_buf:
+            self.db.executemany(
+                "INSERT OR IGNORE INTO edges VALUES(?,?,?,?,?)", fixture_edge_buf
+            )
 
     def _read_protocol_and_abc_contracts(self, symbols):
         method_arities = {
@@ -1387,51 +1573,186 @@ class GraphStore:
             ]
         return impls_of
 
-    def _fanout_subtype_calls(self, symbols, class_bases, mro_method):
+    def _fanout_subtype_calls(
+        self,
+        symbols,
+        class_bases,
+        mro_method,
+        file_lang=None,
+        rewrite_target=None,
+        resolve=None,
+        *,
+        max_subtype_fanout: int | None = None,
+    ):
         impls_of = self._load_subtype_impls(symbols, class_bases)
         if not impls_of:
             return
+        cap = self.max_subtype_fanout if max_subtype_fanout is None else max_subtype_fanout
+        sym_files = {
+            r["symbol_id"]: r["file_path"]
+            for r in self.db.execute(
+                "SELECT symbol_id,file_path FROM symbols WHERE kind IN ('class','interface')"
+            )
+        }
+        prod_live_classes: set[str] = set()
+        test_live_classes: set[str] = set()
+        if resolve is not None and rewrite_target is not None and file_lang is not None:
+            for r in self.db.execute(
+                "SELECT source_file,source_id,target_id,kind FROM raw_edges "
+                "WHERE kind IN ('INSTANTIATES','CLASS_REF','CLASS_DECORATED')"
+            ):
+                rk = r["kind"]
+                if rk == "CLASS_DECORATED":
+                    inst_sid = r["source_id"]
+                else:
+                    lg = file_lang.get(r["source_file"], "py")
+                    inst_sid = resolve(rewrite_target(r["target_id"], lg))
+                if inst_sid in symbols and symbols[inst_sid] == "class":
+                    if rk == "CLASS_REF":
+                        src_id = r["source_id"]
+                        if src_id == inst_sid or src_id.startswith(inst_sid + "."):
+                            continue
+                    if is_test_file(r["source_file"]):
+                        test_live_classes.add(inst_sid)
+                    else:
+                        prod_live_classes.add(inst_sid)
+
         overload_siblings: dict[str, list[str]] = defaultdict(list)
         for sid in symbols:
             if "#" in sid:
                 overload_siblings[sid.partition("#")[0]].append(sid)
         fanout_rows: list[tuple[str, str, str, str, int]] = []
+        mega_diag_rows: list[tuple[str, str, str, str, int, str]] = []
         for row in self.db.execute(
             "SELECT source_file,source_id,target_id,line FROM edges WHERE kind='CALLS'"
         ).fetchall():
             cls_part, _, mname = row["target_id"].rpartition(".")
-            resolved = [
-                mt
-                for csid in impls_of.get(cls_part, ())
-                if (mt := mro_method(csid, mname)) is not None and mt != row["target_id"]
-            ]
-            if 1 <= len(resolved) <= 4:
-                for mt in resolved:
-                    for tgt in (mt, *overload_siblings.get(mt, ())):
-                        fanout_rows.append(
-                            (row["source_file"], row["source_id"], tgt, "CALLS", row["line"])
+            raw_impls = impls_of.get(cls_part)
+            if not raw_impls:
+                continue
+            if is_test_file(row["source_file"]):
+                eligible_impls = list(raw_impls)
+            else:
+                non_test_impls = [
+                    c
+                    for c in raw_impls
+                    if not (
+                        (is_test_file(sym_files.get(c, "")) and c not in prod_live_classes)
+                        or (c in test_live_classes and c not in prod_live_classes)
+                    )
+                ]
+                prod_live = [c for c in non_test_impls if c in prod_live_classes]
+                eligible_impls = prod_live if prod_live else non_test_impls
+            resolved = sorted(
+                dict.fromkeys(
+                    mt
+                    for csid in eligible_impls
+                    if (mt := mro_method(csid, mname)) is not None and mt != row["target_id"]
+                )
+            )
+            if not resolved:
+                continue
+            if len(resolved) > cap:
+                count_str = str(len(resolved))
+                mega_diag_rows.append(
+                    (
+                        row["source_file"],
+                        row["source_id"],
+                        row["target_id"],
+                        "MEGAMORPHIC_CALL",
+                        row["line"],
+                        count_str,
+                    )
+                )
+                for ov_mt in resolved[cap:]:
+                    for ov_tgt in (ov_mt, *overload_siblings.get(ov_mt, ())):
+                        mega_diag_rows.append(
+                            (
+                                row["source_file"],
+                                row["source_id"],
+                                ov_tgt,
+                                "MEGAMORPHIC_SUBTYPE",
+                                row["line"],
+                                count_str,
+                            )
                         )
+                selected_targets = resolved[:cap]
+            else:
+                selected_targets = resolved
+            for mt in selected_targets:
+                for tgt in (mt, *overload_siblings.get(mt, ())):
+                    fanout_rows.append(
+                        (row["source_file"], row["source_id"], tgt, "CALLS", row["line"])
+                    )
         if fanout_rows:
             self.db.executemany(
                 "INSERT OR IGNORE INTO edges VALUES(?,?,?,?,?)",
                 fanout_rows,
             )
+        if mega_diag_rows:
+            self.db.executemany(
+                "INSERT INTO diagnostics VALUES(?,?,?,?,?,?)",
+                mega_diag_rows,
+            )
+
+    def is_external_callback_reachable(self, symbol_id: str) -> bool:
+        row = self.db.execute(
+            "SELECT file_path,module,qualname,kind FROM symbols WHERE symbol_id=?",
+            (symbol_id,),
+        ).fetchone()
+        if (
+            row is None
+            or row["kind"] != "method"
+            or not row["file_path"].endswith(".py")
+            or "." not in row["qualname"]
+        ):
+            return False
+        cls_sid = f"{row['module']}:{row['qualname'].rpartition('.')[0]}"
+        class_bases_list: dict[str, list[str]] = defaultdict(list)
+        for r in self.db.execute(
+            "SELECT source_id,target_id FROM edges WHERE kind='INHERITS' ORDER BY line"
+        ):
+            if r["target_id"] not in class_bases_list[r["source_id"]]:
+                class_bases_list[r["source_id"]].append(r["target_id"])
+        mro = compute_c3_mro(cls_sid, class_bases_list)
+        for anc in mro:
+            for dr in self.db.execute(
+                "SELECT target FROM diagnostics WHERE source_id=? AND kind='INHERITS'",
+                (anc,),
+            ):
+                leaf = dr["target"].rsplit(".", 1)[-1].rsplit(":", 1)[-1].lstrip("?")
+                if leaf and leaf not in NON_CALLBACK_EXTERNAL_BASES:
+                    return True
+        return False
 
     def rows(self, sql, args=()):
         return [dict(row) for row in self.db.execute(sql, args)]
 
     def _upstream_with_imports(self, symbol_id: str, import_cond: str) -> list[str]:
         sql = f"""
-            WITH RECURSIVE upstream(node) AS (
+            WITH RECURSIVE
+            pure_barrels(node) AS (
+                SELECT DISTINCT source_id FROM raw_edges WHERE kind='PURE_BARREL_INIT'
+            ),
+            all_edges(source_id, target_id, kind) AS (
+                SELECT source_id, target_id, kind FROM edges
+                UNION ALL
+                SELECT source_id, target, 'CALLS' FROM diagnostics WHERE kind='MEGAMORPHIC_SUBTYPE'
+            ),
+            upstream(node) AS (
                 SELECT ?
-                UNION SELECT e.source_id FROM edges e JOIN upstream u ON e.target_id=u.node
+                UNION SELECT e.source_id FROM all_edges e JOIN upstream u ON e.target_id=u.node
                     WHERE e.kind='TESTS'
-                       OR (e.kind='IMPORTS' AND {import_cond})
+                       OR (
+                           e.kind='IMPORTS'
+                           AND ({import_cond})
+                           AND NOT (u.node != ? AND u.node IN (SELECT node FROM pure_barrels))
+                       )
                        OR (e.kind='CALLS' AND NOT (e.source_id LIKE '%:' AND u.node LIKE e.source_id || '%'))
                        OR (e.kind='DEFINES' AND e.source_id NOT LIKE '%:')
             ) SELECT node FROM upstream ORDER BY node
         """
-        return [row["node"] for row in self.db.execute(sql, (symbol_id,))]
+        return [row["node"] for row in self.db.execute(sql, (symbol_id, symbol_id))]
 
     def upstream(self, symbol_id):
         """Reverse static reachability, excluding module-level DEFINES and self-module entrypoint hub climbing."""

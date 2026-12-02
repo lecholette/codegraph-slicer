@@ -39,6 +39,7 @@ class Symbol:
     start: int
     end: int
     cx: int
+    external_callback_reachable: bool = False
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,7 @@ class FileAnalysis:
     skeleton: str
     symbols: tuple[Symbol, ...]
     edges: tuple[Edge, ...]
+    module_init_side_effect: bool = False
 
 
 # Ends the module path of an import target: `from pkg.sub import x` is "pkg.sub|x".
@@ -65,6 +67,34 @@ MODULE_END = "|"
 TS_JS_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
 SUPPORTED_EXTENSIONS = (".py", ".java", *TS_JS_EXTENSIONS)
 _EXCLUDED_SUFFIXES = (".d.ts", ".min.js", ".bundle.js")
+NON_PY_FALLBACK_EXTENSIONS = (
+    ".toml",
+    ".yaml",
+    ".yml",
+    ".json",
+    ".so",
+    ".pyx",
+    ".pyd",
+    ".ini",
+    ".cfg",
+)
+NON_CALLBACK_EXTERNAL_BASES = frozenset(
+    {
+        "object",
+        "ABC",
+        "ABCMeta",
+        "Protocol",
+        "Generic",
+        "Enum",
+        "IntEnum",
+        "StrEnum",
+        "Flag",
+        "IntFlag",
+    }
+)
+_PASSIVE_PY_CLASS_DECORATORS = frozenset(
+    {"dataclass", "final", "runtime_checkable", "total_ordering", "unique"}
+)
 _TS_JS_TEST_SUFFIXES = tuple(
     f"{tag}{ext}" for tag in (".test", ".spec") for ext in TS_JS_EXTENSIONS
 )
@@ -74,11 +104,25 @@ def is_supported_source_path(path: str) -> bool:
     return path.endswith(SUPPORTED_EXTENSIONS) and not path.endswith(_EXCLUDED_SUFFIXES)
 
 
+def is_fallback_config_or_native_path(path: str) -> bool:
+    base = path.split(":", 1)[0].replace("\\", "/").strip()
+    if not base or is_supported_source_path(base):
+        return False
+    name = base.rsplit("/", 1)[-1]
+    return name == "pyproject.toml" or name.endswith(NON_PY_FALLBACK_EXTENSIONS)
+
+
 def is_test_path(path: str) -> bool:
     parts = path.replace("\\", "/").split("/")
     name = parts[-1]
     if path.endswith(".py"):
-        return any(part == "tests" for part in parts) or name.startswith("test_")
+        return (
+            any(part in {"tests", "test"} for part in parts[:-1])
+            or any(part == "tests" for part in parts)
+            or name.startswith("test_")
+            or name.endswith("_test.py")
+            or name == "conftest.py"
+        )
     if path.endswith(".java"):
         return (
             any(
@@ -94,6 +138,9 @@ def is_test_path(path: str) -> bool:
             or name.endswith(_TS_JS_TEST_SUFFIXES)
         )
     return False
+
+
+is_test_file = is_test_path
 
 
 def plain_target(target: str) -> str:
@@ -867,6 +914,11 @@ def extract_file(
                 if is_class
                 else 1 + sum(isinstance(n, branch_types) for n in branches(node))
             )
+            is_ext_cb_method = (
+                kind == "method"
+                and bool(scope)
+                and (module + ":" + ".".join(scope)) in external_callback_classes
+            )
             symbols.append(
                 Symbol(
                     sid,
@@ -876,8 +928,37 @@ def extract_file(
                     start,
                     end,
                     cx,
+                    external_callback_reachable=is_ext_cb_method,
                 )
             )
+            if not is_class:
+                fixture_name = _extract_pytest_fixture_name(node)
+                if fixture_name is not None:
+                    edges.append(Edge(sid, fixture_name, "PYTEST_FIXTURE", node.lineno))
+                if fixture_name is not None or (is_test and node.name.startswith("test")):
+                    raw_params = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
+                    if kind == "method" and raw_params and raw_params[0].arg in {"self", "cls"}:
+                        raw_params = raw_params[1:]
+                    for fparam in raw_params:
+                        edges.append(
+                            Edge(
+                                sid,
+                                fparam.arg,
+                                "PYTEST_FIXTURE_PARAM",
+                                getattr(fparam, "lineno", node.lineno),
+                            )
+                        )
+            else:
+                for dec in node.decorator_list:
+                    dec_t = dec.func if isinstance(dec, ast.Call) else dec
+                    dec_leaf = (
+                        dec_t.id
+                        if isinstance(dec_t, ast.Name)
+                        else (dec_t.attr if isinstance(dec_t, ast.Attribute) else "")
+                    )
+                    if dec_leaf not in _PASSIVE_PY_CLASS_DECORATORS:
+                        edges.append(Edge(sid, sid, "CLASS_DECORATED", node.lineno))
+                        break
             for decorator in node.decorator_list:
                 self.visit(decorator)
             scope.append(node.name)
@@ -1175,6 +1256,14 @@ def extract_file(
             if not deferred_emitted:
                 for target in targets:
                     emit(target, "CALLS", node.lineno)
+            is_super_call = isinstance(node.func, ast.Name) and node.func.id == "super"
+            if not is_super_call:
+                for target in targets:
+                    if (
+                        not target.startswith(("?", "__builtin__:"))
+                        and target not in local_function_sids
+                    ):
+                        edges.append(Edge(owner(), target, "INSTANTIATES", node.lineno))
             for arg in [*node.args, *(kw.value for kw in node.keywords if kw.value is not None)]:
                 if isinstance(arg, (ast.Name, ast.Attribute)):
                     arg_ref = reference(arg)
@@ -1190,6 +1279,44 @@ def extract_file(
             ):
                 emit(node.value, "IMPORTS", node.lineno)
 
+        def visit_If(self, node: ast.If):
+            nonlocal type_checking_depth
+            is_tc = (
+                isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING"
+            ) or (
+                isinstance(node.test, ast.Attribute) and node.test.attr == "TYPE_CHECKING"
+            )
+            self.visit(node.test)
+            if is_tc:
+                type_checking_depth += 1
+            try:
+                for s in node.body:
+                    self.visit(s)
+            finally:
+                if is_tc:
+                    type_checking_depth -= 1
+            for s in node.orelse:
+                self.visit(s)
+
+        def visit_Name(self, node: ast.Name):
+            if (
+                type_checking_depth == 0
+                and isinstance(node.ctx, ast.Load)
+                and node.id not in {"self", "cls"}
+                and node.id not in _PY_BUILTINS
+            ):
+                ref = reference(node)
+                if not ref.startswith(("?", "__builtin__:")) and ref not in local_function_sids:
+                    edges.append(Edge(owner(), ref, "CLASS_REF", node.lineno))
+
+        def visit_Attribute(self, node: ast.Attribute):
+            if type_checking_depth == 0 and isinstance(node.ctx, ast.Load):
+                ref = reference(node)
+                if not ref.startswith(("?", "__builtin__:")) and ref not in local_function_sids:
+                    edges.append(Edge(owner(), ref, "CLASS_REF", node.lineno))
+            self.generic_visit(node)
+
+    type_checking_depth = 0
     frames.append(bindings(tree.body))
     # A function or class body that declares `global Name` and binds it makes the module name unknown.
     for node in ast.walk(tree):
@@ -1227,7 +1354,148 @@ def extract_file(
             return False
         return True
 
+    def _extract_pytest_fixture_name(
+        fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    ) -> str | None:
+        for dec in fn_node.decorator_list:
+            call_dec = dec if isinstance(dec, ast.Call) else None
+            target = call_dec.func if call_dec is not None else dec
+            is_fix = (isinstance(target, ast.Name) and target.id == "fixture") or (
+                isinstance(target, ast.Attribute) and target.attr == "fixture"
+            )
+            if not is_fix:
+                continue
+            if call_dec is not None:
+                for kw in call_dec.keywords:
+                    if (
+                        kw.arg == "name"
+                        and isinstance(kw.value, ast.Constant)
+                        and isinstance(kw.value.value, str)
+                        and kw.value.value
+                    ):
+                        return kw.value.value
+            return fn_node.name
+        return None
+
+    def _has_abstractmethod_decorator(
+        fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    ) -> bool:
+        for dec in fn_node.decorator_list:
+            target = dec.func if isinstance(dec, ast.Call) else dec
+            if (isinstance(target, ast.Name) and target.id == "abstractmethod") or (
+                isinstance(target, ast.Attribute) and target.attr == "abstractmethod"
+            ):
+                return True
+        return False
+
+    def _is_pure_init_expr(expr: ast.AST | None) -> bool:
+        if expr is None or isinstance(expr, (ast.Constant, ast.Lambda)):
+            return True
+        if isinstance(expr, ast.Name):
+            return True
+        if isinstance(expr, ast.Attribute):
+            return _is_pure_init_expr(expr.value)
+        if isinstance(expr, ast.Starred):
+            return _is_pure_init_expr(expr.value)
+        if isinstance(expr, ast.Subscript):
+            return _is_pure_init_expr(expr.value) and _is_pure_init_expr(expr.slice)
+        if isinstance(expr, ast.Slice):
+            return (
+                _is_pure_init_expr(expr.lower)
+                and _is_pure_init_expr(expr.upper)
+                and _is_pure_init_expr(expr.step)
+            )
+        if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+            return all(_is_pure_init_expr(e) for e in expr.elts)
+        if isinstance(expr, ast.Dict):
+            return all(
+                _is_pure_init_expr(k) and _is_pure_init_expr(v)
+                for k, v in zip(expr.keys, expr.values)
+            )
+        if isinstance(expr, ast.UnaryOp):
+            return _is_pure_init_expr(expr.operand)
+        if isinstance(expr, ast.BinOp):
+            return _is_pure_init_expr(expr.left) and _is_pure_init_expr(expr.right)
+        if isinstance(expr, ast.BoolOp):
+            return all(_is_pure_init_expr(v) for v in expr.values)
+        if isinstance(expr, ast.IfExp):
+            return (
+                _is_pure_init_expr(expr.test)
+                and _is_pure_init_expr(expr.body)
+                and _is_pure_init_expr(expr.orelse)
+            )
+        return False
+
+    def _is_pure_assign_target(target: ast.AST) -> bool:
+        if isinstance(target, ast.Name):
+            return True
+        if isinstance(target, (ast.Tuple, ast.List)):
+            return all(_is_pure_assign_target(e) for e in target.elts)
+        return False
+
+    def _is_non_import_guard(test: ast.AST) -> bool:
+        if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+            return True
+        if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
+            return True
+        if (
+            isinstance(test, ast.Compare)
+            and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.Eq)
+            and len(test.comparators) == 1
+        ):
+            pair = (test.left, test.comparators[0])
+            for lhs, rhs in (pair, (pair[1], pair[0])):
+                if (
+                    isinstance(lhs, ast.Name)
+                    and lhs.id == "__name__"
+                    and isinstance(rhs, ast.Constant)
+                    and rhs.value == "__main__"
+                ):
+                    return True
+        return False
+
+    module_side_effects: list[tuple[int, str]] = []
+    for top_stmt in tree.body:
+        if isinstance(
+            top_stmt,
+            (
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+                ast.ClassDef,
+                ast.TypeAlias,
+                ast.Import,
+                ast.ImportFrom,
+                ast.Pass,
+            ),
+        ):
+            continue
+        if isinstance(top_stmt, ast.Expr) and isinstance(top_stmt.value, ast.Constant):
+            continue
+        if isinstance(top_stmt, ast.Assign) and (
+            all(_is_pure_assign_target(t) for t in top_stmt.targets)
+            and _is_pure_init_expr(top_stmt.value)
+        ):
+            continue
+        if isinstance(top_stmt, ast.AnnAssign) and (
+            _is_pure_assign_target(top_stmt.target)
+            and _is_pure_init_expr(top_stmt.value)
+        ):
+            continue
+        if isinstance(top_stmt, ast.If) and _is_non_import_guard(top_stmt.test) and not top_stmt.orelse:
+            continue
+        fp = hashlib.sha256(
+            ast.dump(top_stmt, include_attributes=False).encode("utf-8")
+        ).hexdigest()[:16]
+        module_side_effects.append((getattr(top_stmt, "lineno", 1), fp))
+        edges.append(Edge(f"{module}:", fp, "MODULE_SIDE_EFFECT", getattr(top_stmt, "lineno", 1)))
+
+    if (path == "__init__.py" or path.endswith("/__init__.py")) and not module_side_effects:
+        edges.append(Edge(f"{module}:", "1", "PURE_BARREL_INIT", 0))
+
     # Pre-scan top-level classes, methods, type aliases, fields, and dispatch tables
+    direct_external_classes: set[str] = set()
+    own_root_pkg = module.split(".", 1)[0]
     for stmt in tree.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             local_function_sids.add(f"{module}:{stmt.name}")
@@ -1238,9 +1506,12 @@ def extract_file(
                 ref for b in stmt.bases if not (ref := reference(b)).startswith("?")
             )
             mset: set[str] = set()
+            has_abs_method = False
             for member in stmt.body:
                 if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     mset.add(member.name)
+                    if _has_abstractmethod_decorator(member):
+                        has_abs_method = True
                     local_function_sids.add(f"{csid}.{member.name}")
                     marity = _calc_arity(member, True)
                     method_arity[(csid, member.name)] = marity
@@ -1259,23 +1530,43 @@ def extract_file(
                 for b in stmt.bases
             ):
                 protocol_classes.add(csid)
-            elif any(
+            elif has_abs_method or any(
                 (isinstance(b, ast.Name) and b.id in {"ABC", "ABCMeta"})
                 or (isinstance(b, ast.Attribute) and b.attr in {"ABC", "ABCMeta"})
                 for b in stmt.bases
             ):
                 abc_classes.add(csid)
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ClassDef):
+            csid = f"{module}:{stmt.name}"
+            for b in stmt.bases:
+                bref = reference(b)
+                if bref in local_class_sids or bref.startswith("?"):
+                    continue
+                plain_b = plain_target(bref)
+                leaf_b = plain_b.rsplit(".", 1)[-1].rsplit(":", 1)[-1]
+                if leaf_b in NON_CALLBACK_EXTERNAL_BASES:
+                    continue
+                top_b = plain_b.split(".", 1)[0].split(":", 1)[0]
+                in_workspace = (
+                    (top_b in packages or top_b == own_root_pkg)
+                    if packages
+                    else (bool(package) and top_b == own_root_pkg)
+                )
+                if not in_workspace:
+                    direct_external_classes.add(csid)
+
+    external_callback_classes: set[str] = {
+        csid
+        for csid in local_class_sids
+        if any(anc in direct_external_classes for anc in compute_c3_mro(csid, class_bases))
+    }
+
     for asid in sorted(abc_classes):
         for m in sorted(class_methods.get(asid, ())):
             if not m.startswith("_"):
                 edges.append(Edge(asid, m, "ABC_METHOD", 0))
-        impls = sorted(
-            csid
-            for csid in (local_class_sids - abc_classes - protocol_classes)
-            if asid in compute_c3_mro(csid, class_bases)
-        )
-        if impls:
-            type_aliases[asid] = (asid, *impls)
     for psid in sorted(protocol_classes):
         req_methods = {m for m in class_methods.get(psid, ()) if not m.startswith("_")}
         if req_methods:
@@ -1305,7 +1596,6 @@ def extract_file(
                 )
             )
             if impls:
-                type_aliases[psid] = (psid, *impls)
                 for impl_sid in impls:
                     if psid not in structural_protocols_of.get(impl_sid, ()):
                         structural_protocols_of[impl_sid] = (*structural_protocols_of.get(impl_sid, ()), psid)
@@ -1433,4 +1723,5 @@ def extract_file(
         skeleton,
         tuple(symbols),
         tuple(sorted(set(edges), key=lambda e: (e.source, e.target, e.kind, e.line))),
+        module_init_side_effect=bool(module_side_effects),
     )

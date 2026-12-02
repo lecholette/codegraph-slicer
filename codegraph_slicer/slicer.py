@@ -15,6 +15,7 @@ import textwrap
 from .ast_extractor import (
     TS_JS_EXTENSIONS,
     CodeGraphError,
+    is_fallback_config_or_native_path,
     is_supported_source_path,
     is_test_path,
 )
@@ -356,7 +357,8 @@ def _anchor(store, anchor):
 
 def query_call_impact(
     store, anchor, *, max_depth=3, max_nodes=200, unknown_boundary_limit=0,
-    max_tokens=8000, database=None, render_estimator=None, output_format="json"
+    max_tokens=8000, database=None, render_estimator=None, output_format="json",
+    changed_paths=(),
 ):
     """Return bounded transitive callers over resolved CALLS edges only."""
     if not isinstance(max_depth, int) or isinstance(max_depth, bool) or max_depth <= 0:
@@ -382,18 +384,62 @@ def query_call_impact(
             database=database,
             render_estimator=render_estimator,
             output_format=output_format,
+            changed_paths=changed_paths,
         )
 
 
 def _query_call_impact_in_snapshot(
     store, anchor, *, max_depth=3, max_nodes=200, unknown_boundary_limit=0,
-    max_tokens=8000, database=None, render_estimator=None, output_format="json"
+    max_tokens=8000, database=None, render_estimator=None, output_format="json",
+    changed_paths=(),
 ):
+    fallback_reasons: list[str] = []
+    for raw_cp in changed_paths:
+        if is_fallback_config_or_native_path(raw_cp):
+            reason = f"non_py_config_or_native_path:{raw_cp.split(':', 1)[0].replace(chr(92), '/').strip()}"
+            if reason not in fallback_reasons:
+                fallback_reasons.append(reason)
+
+    if is_fallback_config_or_native_path(anchor):
+        norm_anchor = anchor.replace("\\", "/").strip()
+        anchor_reason = f"non_py_config_or_native_path:{norm_anchor.split(':', 1)[0]}"
+        if anchor_reason not in fallback_reasons:
+            fallback_reasons = [anchor_reason, *fallback_reasons]
+        boundary_count = store.rows(
+            "SELECT count(*) AS count FROM diagnostics WHERE kind='CALLS'"
+        )[0]["count"]
+        fb_payload = {
+            "profile": "python-call-impact-v2",
+            "anchor": norm_anchor,
+            "query": {
+                "max_depth": max_depth,
+                "max_nodes": max_nodes,
+                "unknown_boundaries": unknown_boundary_limit,
+            },
+            "callers": [],
+            "omitted": {"max_nodes": 0, "budget": 0},
+            "unknown_boundaries": [],
+            "unknown_boundary_count": boundary_count,
+            "unknown_boundaries_omitted": boundary_count,
+            "unknown_boundary_scope": "indexed_snapshot; unresolved calls are not linked to the anchor",
+            "truncated": False,
+            "full_suite_fallback_required": True,
+            "fallback_reasons": fallback_reasons,
+            "retrieve_details": "",
+        }
+        measured_fb = _with_output_tokens(fb_payload, render_estimator)
+        if measured_fb["tokens"] > max_tokens:
+            raise InvalidBudgetError(
+                f"impact header and first caller require {measured_fb['tokens']} tokens; budget is {max_tokens}"
+            )
+        return measured_fb
+
     target = _anchor(store, anchor)
     if target["kind"] not in {"function", "async_function", "method"}:
         raise AnchorNotFoundError(f"impact requires an observed function or method anchor: {anchor}")
 
     anchor_id = target["symbol_id"]
+    ext_cb_reachable = store.is_external_callback_reachable(anchor_id)
     visited = {anchor_id}
     callers = []
     frontier = [(anchor_id, 0)]
@@ -401,16 +447,34 @@ def _query_call_impact_in_snapshot(
     while frontier:
         next_frontier = []
         for callee, depth in sorted(frontier):
+            base_mega = {
+                (r["source_id"], int(r["line"])): r["reason"]
+                for r in store.rows(
+                    "SELECT source_id,line,reason FROM diagnostics "
+                    "WHERE target=? AND kind='MEGAMORPHIC_CALL'",
+                    (callee,),
+                )
+            }
             incoming = store.rows(
-                """SELECT e.source_id,e.target_id,e.kind,e.line FROM edges e
-                   JOIN symbols s ON s.symbol_id=e.source_id
+                """SELECT e.source_id,e.target_id,'CALLS' AS kind,e.line,'' AS mega_count
+                   FROM edges e JOIN symbols s ON s.symbol_id=e.source_id
                    WHERE e.target_id=? AND e.kind='CALLS'
                      AND s.kind IN ('function','async_function','method')
-                   ORDER BY e.source_id,e.line""",
-                (callee,),
+                   UNION ALL
+                   SELECT d.source_id,d.target AS target_id,'CALLS' AS kind,d.line,d.reason AS mega_count
+                   FROM diagnostics d JOIN symbols s ON s.symbol_id=d.source_id
+                   WHERE d.target=? AND d.kind='MEGAMORPHIC_SUBTYPE'
+                     AND s.kind IN ('function','async_function','method')
+                   ORDER BY 1,4""",
+                (callee, callee),
             )
             for edge in incoming:
                 caller = edge["source_id"]
+                m_cnt = edge["mega_count"] or base_mega.get((caller, int(edge["line"])), "")
+                if m_cnt:
+                    m_reason = f"megamorphic_dispatch:{caller}->{callee}(count={m_cnt})"
+                    if m_reason not in fallback_reasons:
+                        fallback_reasons.append(m_reason)
                 if caller in visited:
                     continue
                 visited.add(caller)
@@ -436,8 +500,12 @@ def _query_call_impact_in_snapshot(
             """SELECT e.source_id FROM edges e JOIN symbols s
                 ON s.symbol_id=e.source_id WHERE e.target_id=?
                 AND e.kind='CALLS' AND s.kind IN ('function','async_function','method')
-                ORDER BY e.source_id""",
-            (caller,),
+               UNION ALL
+               SELECT d.source_id FROM diagnostics d JOIN symbols s
+                ON s.symbol_id=d.source_id WHERE d.target=?
+                AND d.kind='MEGAMORPHIC_SUBTYPE' AND s.kind IN ('function','async_function','method')
+               ORDER BY 1""",
+            (caller, caller),
         )
         if any(row["source_id"] not in visited for row in possible_callers):
             depth_limit_hit = True
@@ -491,6 +559,11 @@ def _query_call_impact_in_snapshot(
         "truncated": False,
         "retrieve_details": "",
     }
+    if ext_cb_reachable:
+        result["external_callback_reachable"] = True
+    if fallback_reasons:
+        result["full_suite_fallback_required"] = True
+        result["fallback_reasons"] = fallback_reasons
 
     def measured(rows, boundaries):
         candidate = dict(result)
@@ -1416,6 +1489,7 @@ def _build_type_summaries(
     enclosing_py_classes: set[str] | None = None,
     contracts: bool = False,
     contract_cache: dict | None = None,
+    max_subtype_fanout: int = 16,
 ):
     from .contracts import format_symbol_contract_lines
 
@@ -1465,7 +1539,12 @@ def _build_type_summaries(
             if contracts and method["qualname"].rsplit(".", 1)[-1] not in ctor_hdr_names:
                 lines.extend(
                     format_symbol_contract_lines(
-                        store, method, comment_pfx, indent="    ", cache=contract_cache
+                        store,
+                        method,
+                        comment_pfx,
+                        indent="    ",
+                        cache=contract_cache,
+                        max_subtype_fanout=max_subtype_fanout,
                     )
                 )
         item_record = _slice_item(row, False)
@@ -1513,7 +1592,12 @@ def _build_type_summaries(
             elif contracts and m_short not in ctor_names:
                 compact_lines.extend(
                     format_symbol_contract_lines(
-                        store, method, comment_pfx, indent="        ", cache=contract_cache
+                        store,
+                        method,
+                        comment_pfx,
+                        indent="        ",
+                        cache=contract_cache,
+                        max_subtype_fanout=max_subtype_fanout,
                     )
                 )
         omitted_m = len(methods) - len(kept_methods)
@@ -2066,6 +2150,7 @@ def slice_context(
     store, anchors, max_tokens=8000, include_callee_bodies=False, *,
     render_estimator=None, database=None, target_mode="full", dedup_session=False,
     contracts: bool | None = None,
+    max_subtype_fanout: int = 16,
 ):
     from .contracts import is_contracts_enabled
 
@@ -2075,6 +2160,12 @@ def slice_context(
         or max_tokens <= 0
     ):
         raise InvalidBudgetError("max_tokens must be a positive integer")
+    if (
+        not isinstance(max_subtype_fanout, int)
+        or isinstance(max_subtype_fanout, bool)
+        or max_subtype_fanout < 1
+    ):
+        raise InvalidBudgetError("max_subtype_fanout must be a positive integer")
     if target_mode not in ("full", "skeleton"):
         raise ValueError(f"Unsupported target_mode: {target_mode}")
     if not anchors:
@@ -2092,6 +2183,7 @@ def slice_context(
                 target_mode=target_mode,
                 dedup_session=dedup_session,
                 contracts=use_contracts,
+                max_subtype_fanout=max_subtype_fanout,
             )
         except RequiredAnchorOverflow:
             if not use_contracts:
@@ -2106,6 +2198,7 @@ def slice_context(
                 target_mode=target_mode,
                 dedup_session=dedup_session,
                 contracts=False,
+                max_subtype_fanout=max_subtype_fanout,
             )
 
 
@@ -2188,6 +2281,7 @@ def _verified_overflow_budget(
     target_mode: str,
     dedup_session,
     contracts: bool = False,
+    max_subtype_fanout: int = 16,
 ) -> int:
     for _ in range(4):
         try:
@@ -2201,6 +2295,7 @@ def _verified_overflow_budget(
                 target_mode=target_mode,
                 dedup_session=dedup_session,
                 contracts=contracts,
+                max_subtype_fanout=max_subtype_fanout,
                 _probing_overflow=True,
             )
             return needed
@@ -2224,6 +2319,7 @@ def _slice_context_in_snapshot(
     target_mode="full",
     dedup_session=False,
     contracts: bool = False,
+    max_subtype_fanout: int = 16,
     _probing_overflow: bool = False,
 ):
     chosen, unresolved_anchors = _resolve_anchor_batch_with_status(store, anchors)
@@ -2391,6 +2487,7 @@ def _slice_context_in_snapshot(
         enclosing_py_classes=enclosing_py_classes,
         contracts=contracts,
         contract_cache=contract_cache,
+        max_subtype_fanout=max_subtype_fanout,
     )
     from .pagerank import rank
 
@@ -2419,6 +2516,29 @@ def _slice_context_in_snapshot(
                 data_contracts = []
             if data_contracts:
                 payload["data_contracts"] = data_contracts
+            if contracts:
+                emitted_syms = {
+                    entry["symbol"] for group in sections.values() for entry in group
+                } | set(chosen)
+                mega_seen: set[tuple[str, str]] = set()
+                mega_list: list[dict] = []
+                for ck, cv in sorted(
+                    (
+                        (k, v)
+                        for k, v in contract_cache.items()
+                        if isinstance(k, tuple) and len(k) == 3 and k[0] == "callees"
+                    ),
+                    key=lambda kv: kv[0][1],
+                ):
+                    if ck[1] not in emitted_syms:
+                        continue
+                    for mrec in cv[1]:
+                        mkey = (mrec["symbol"], mrec["target"])
+                        if mkey not in mega_seen:
+                            mega_seen.add(mkey)
+                            mega_list.append(mrec)
+                if mega_list:
+                    payload["megamorphic_dispatches"] = mega_list
         if unresolved_anchors:
             payload["unresolved_anchors"] = list(unresolved_anchors)
         dropped = {
@@ -2502,7 +2622,12 @@ def _slice_context_in_snapshot(
 
                 extra_lines.extend(
                     format_symbol_contract_lines(
-                        store, cand_row, comment_pfx, indent="    ", cache=contract_cache
+                        store,
+                        cand_row,
+                        comment_pfx,
+                        indent="    ",
+                        cache=contract_cache,
+                        max_subtype_fanout=max_subtype_fanout,
                     )
                 )
             ret_expr = _extract_outer_return_hint(cand_row["body"])
@@ -2622,6 +2747,7 @@ def _slice_context_in_snapshot(
                 target_mode,
                 dedup_session,
                 contracts,
+                max_subtype_fanout,
             )
         )
         raise RequiredAnchorOverflow(
@@ -2670,6 +2796,7 @@ def _slice_context_in_snapshot(
                 target_mode,
                 dedup_session,
                 contracts,
+                max_subtype_fanout,
             )
         )
         raise RequiredAnchorOverflow(
