@@ -1275,6 +1275,9 @@ def extract_typescript_file(
                         emit(owner_sid, target_cls, "CALLS", start_line(desc))
                         if not target_cls.startswith("?"):
                             emit(owner_sid, target_cls, "USES_TYPE", start_line(desc))
+                            edges.append(
+                                Edge(owner_sid, target_cls, "INSTANTIATES", start_line(desc))
+                            )
                 targs = child_of_type(desc, "type_arguments")
                 emit_type_uses(owner_sid, targs, tparams)
             elif desc.type in {"jsx_opening_element", "jsx_self_closing_element"}:

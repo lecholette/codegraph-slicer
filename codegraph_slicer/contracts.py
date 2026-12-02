@@ -8,12 +8,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .ast_extractor import is_test_file
 from .treesitter_support import (
     child_of_type,
     node_text,
     parser_for,
     scoped_descendants,
 )
+
+DEFAULT_MAX_SUBTYPE_FANOUT = 16
 
 _PY_MUTATING_METHODS = frozenset(
     {"clear", "pop", "append", "extend", "update", "add", "remove", "discard", "setdefault"}
@@ -163,6 +166,7 @@ class StubContract:
         callees: list[tuple[str, StubContract]],
         comment_pfx: str,
         indent: str = "    ",
+        megamorphic_counts: tuple[int, ...] = (),
     ) -> list[str]:
         req_lines = [expr for expr, _ in self.requires[:2]]
         raise_lines = [expr for expr, _ in self.raises]
@@ -177,6 +181,8 @@ class StubContract:
         lines.extend(f"{indent}{comment_pfx} @raises: {r_expr}" for r_expr in raise_lines[:3])
         if self.mutates:
             lines.append(f"{indent}{comment_pfx} @mutates: {', '.join(self.mutates)}")
+        for count in megamorphic_counts:
+            lines.append(f"{indent}{comment_pfx} @megamorphic_dispatch_unbounded(count={count})")
         return lines
 
 
@@ -600,30 +606,150 @@ def extract_direct_contract(body: str, file_path: str) -> StubContract:
     return _BraceContractScanner.extract(body, file_path)
 
 
-def _resolve_callees(store, sid: str, memo: dict[Any, Any]) -> list[tuple[str, StubContract]]:
-    callees_key = ("callees", sid)
+def _resolve_callees(
+    store,
+    sid: str,
+    memo: dict[Any, Any],
+    *,
+    caller_file_path: str = "",
+    max_subtype_fanout: int = DEFAULT_MAX_SUBTYPE_FANOUT,
+) -> tuple[list[tuple[str, StubContract]], list[dict[str, Any]]]:
+    callees_key = ("callees", sid, max_subtype_fanout)
     cached = memo.get(callees_key)
     if cached is not None:
         return cached
+
+    prod_caller = bool(caller_file_path) and not is_test_file(caller_file_path)
+    abc_classes_key = "_abc_proto_classes"
+    abc_proto_classes = memo.get(abc_classes_key)
+    if abc_proto_classes is None:
+        abc_proto_classes = {
+            r["source_id"]
+            for r in store.rows(
+                "SELECT DISTINCT source_id FROM raw_edges WHERE kind IN ('ABC_METHOD', 'PROTOCOL_METHOD')"
+            )
+        } | {
+            r["symbol_id"]
+            for r in store.rows("SELECT symbol_id FROM symbols WHERE kind='interface'")
+        }
+        memo[abc_classes_key] = abc_proto_classes
+
+    mega_diags: dict[tuple[int, str], int] = {}
+    for drow in store.rows(
+        "SELECT target, line, reason FROM diagnostics "
+        "WHERE source_id = ? AND kind = 'MEGAMORPHIC_CALL' ORDER BY line, target",
+        (sid,),
+    ):
+        try:
+            mega_diags[(int(drow["line"]), drow["target"])] = int(drow["reason"])
+        except ValueError:
+            continue
+
     callee_rows = store.rows(
-        """SELECT DISTINCT s.symbol_id, s.qualname, s.file_path, s.body
+        """SELECT s.symbol_id, s.qualname, s.file_path, s.body, s.module, e.line AS call_line
            FROM symbols s JOIN edges e ON s.symbol_id = e.target_id
            WHERE e.source_id = ? AND e.kind = 'CALLS' AND s.kind IN ('function', 'method')
            ORDER BY e.line, s.symbol_id""",
         (sid,),
     )
-    callees: list[tuple[str, StubContract]] = []
+
+    # Group by (call_line, method_short_name) to enforce dynamic max_subtype_fanout caps
+    grouped: dict[tuple[int, str], list[dict]] = {}
+    group_order: list[tuple[int, str]] = []
     for crow in callee_rows:
         csid = crow["symbol_id"]
         if csid == sid:
             continue
-        ccontract = memo.get(csid)
-        if ccontract is None:
-            ccontract = extract_direct_contract(crow["body"], crow["file_path"])
-            memo[csid] = ccontract
-        callees.append((crow["qualname"].rsplit(".", 1)[-1], ccontract))
-    memo[callees_key] = callees
-    return callees
+        if prod_caller and is_test_file(crow["file_path"]):
+            continue
+        mshort = crow["qualname"].rsplit(".", 1)[-1]
+        gkey = (int(crow["call_line"]), mshort)
+        if gkey not in grouped:
+            grouped[gkey] = []
+            group_order.append(gkey)
+        if not any(existing["symbol_id"] == csid for existing in grouped[gkey]):
+            grouped[gkey].append(crow)
+
+    callees: list[tuple[str, StubContract]] = []
+    megamorphic_records: list[dict[str, Any]] = []
+    seen_callees: set[str] = set()
+    seen_mega_targets: set[str] = set()
+
+    for call_line, mshort in group_order:
+        cands = grouped[(call_line, mshort)]
+        base_cands = []
+        impl_cands = []
+        for crow in cands:
+            qual = crow["qualname"]
+            cls_sid = f"{crow['module']}:{qual.rpartition('.')[0]}" if "." in qual else ""
+            if cls_sid and cls_sid in abc_proto_classes:
+                base_cands.append(crow)
+            else:
+                impl_cands.append(crow)
+
+        recorded_count = None
+        base_target_sid = base_cands[0]["symbol_id"] if base_cands else (
+            cands[0]["symbol_id"] if cands else ""
+        )
+        for b in base_cands:
+            if (call_line, b["symbol_id"]) in mega_diags:
+                recorded_count = mega_diags[(call_line, b["symbol_id"])]
+                base_target_sid = b["symbol_id"]
+                break
+
+        if recorded_count is not None and recorded_count > max_subtype_fanout:
+            if base_target_sid not in seen_mega_targets:
+                seen_mega_targets.add(base_target_sid)
+                megamorphic_records.append(
+                    {
+                        "symbol": sid,
+                        "target": base_target_sid,
+                        "count": recorded_count,
+                        "max_subtype_fanout": max_subtype_fanout,
+                    }
+                )
+            kept_rows = [*base_cands, *impl_cands[:max_subtype_fanout]]
+        elif base_cands and len(impl_cands) > max_subtype_fanout:
+            if base_target_sid not in seen_mega_targets:
+                seen_mega_targets.add(base_target_sid)
+                megamorphic_records.append(
+                    {
+                        "symbol": sid,
+                        "target": base_target_sid,
+                        "count": len(impl_cands),
+                        "max_subtype_fanout": max_subtype_fanout,
+                    }
+                )
+            kept_rows = [*base_cands, *impl_cands[:max_subtype_fanout]]
+        else:
+            kept_rows = cands
+
+        for crow in kept_rows:
+            csid = crow["symbol_id"]
+            if csid in seen_callees:
+                continue
+            seen_callees.add(csid)
+            ccontract = memo.get(csid)
+            if ccontract is None:
+                ccontract = extract_direct_contract(crow["body"], crow["file_path"])
+                memo[csid] = ccontract
+            callees.append((mshort, ccontract))
+
+    for (call_line, target_sid), count in sorted(mega_diags.items()):
+        if count > max_subtype_fanout and target_sid not in seen_mega_targets:
+            seen_mega_targets.add(target_sid)
+            megamorphic_records.append(
+                {
+                    "symbol": sid,
+                    "target": target_sid,
+                    "count": count,
+                    "max_subtype_fanout": max_subtype_fanout,
+                }
+            )
+
+    res = (callees, megamorphic_records)
+    memo[callees_key] = res
+    return res
 
 
 def format_symbol_contract_lines(
@@ -632,6 +758,8 @@ def format_symbol_contract_lines(
     comment_pfx: str,
     indent: str = "    ",
     cache: dict[Any, Any] | None = None,
+    *,
+    max_subtype_fanout: int = DEFAULT_MAX_SUBTYPE_FANOUT,
 ) -> list[str]:
     sid = row["symbol_id"]
     memo = cache if cache is not None else {}
@@ -639,5 +767,17 @@ def format_symbol_contract_lines(
     if own is None:
         own = extract_direct_contract(row["body"], row["file_path"])
         memo[sid] = own
-    callees = _resolve_callees(store, sid, memo)
-    return own.render_with_callees(callees, comment_pfx=comment_pfx, indent=indent)
+    callees, mega_records = _resolve_callees(
+        store,
+        sid,
+        memo,
+        caller_file_path=row["file_path"],
+        max_subtype_fanout=max_subtype_fanout,
+    )
+    mega_counts = tuple(r["count"] for r in mega_records)
+    return own.render_with_callees(
+        callees,
+        comment_pfx=comment_pfx,
+        indent=indent,
+        megamorphic_counts=mega_counts,
+    )

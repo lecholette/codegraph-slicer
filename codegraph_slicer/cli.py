@@ -1061,6 +1061,7 @@ def main(argv=None):
     slicing.add_argument("--dedup-session", action="store_true", help="compact repeated types and callers across slice calls in the same session")
     slicing.add_argument("--dedup-session-id", default=None, help="explicit session identifier for --dedup-session")
     slicing.add_argument("--contracts", action="store_true", help="annotate compressed method and callee stubs with @requires, @raises, and @mutates")
+    slicing.add_argument("--max-subtype-fanout", type=int, default=16, help="maximum subtype dispatch fan-out before capping with @megamorphic_dispatch_unbounded (default: 16)")
     impact = sub.add_parser(
         "impact",
         help="find bounded transitive callers over resolved call edges",
@@ -1081,6 +1082,7 @@ def main(argv=None):
         "--unknown-boundaries", type=int, default=0,
         help="include up to N unresolved CALLS records (default: count only)",
     )
+    impact.add_argument("--changed-path", action="append", default=[], help="changed file path to check for non-.py config/schema/native fallback; repeatable")
     impact.add_argument("--max-tokens", type=int, default=8000, help="maximum printed output estimate (default: 8000)")
     flow = sub.add_parser(
         "flow", help="query bounded local Python control/data flow",
@@ -1130,6 +1132,7 @@ def main(argv=None):
         help="report imports from SOURCE to TARGET prefixes; repeatable (default: none)",
     )
     delta.add_argument("--selected-test", action="append", default=[], help="select a test path for static gap analysis; repeatable, does not run it (default: none)")
+    delta.add_argument("--changed-path", action="append", default=[], help="changed file path to check for non-.py config/schema/native fallback; repeatable")
     delta.add_argument("--projection", choices=("legacy", "v2"), help="output schema; v2 adds filters and bounded edge samples while preserving filtered totals (default: legacy)")
     delta.add_argument("--anchor", action="append", default=[], help="v2 projection: retain records mentioning this exact symbol or its qualified descendants; repeatable")
     delta.add_argument("--kind", action="append", default=[], help="v2 projection: retain this report category or edge kind (for example CALLS or IMPORTS); repeatable")
@@ -1148,9 +1151,58 @@ def main(argv=None):
     routing.add_argument("--db", "--database", dest="db", required=True, help="existing indexed SQLite database")
     routing.add_argument("--snapshot", action="store_true", help="explicitly query cached historical bytes without checking source freshness")
     routing.add_argument("--prompt", required=True, help="task prompt to route against the indexed codegraph")
+    compacting = sub.add_parser(
+        "compact-output",
+        help="deterministically compact pytest/JSON tool output with optional CAS restore",
+        description=(
+            "Compact repetitive pytest PASS/setup lines and homogeneous JSON arrays\n"
+            "in <2 ms while preserving all failure/exception/governor lines verbatim.\n"
+            "Optionally canonicalize volatile KV-prefix tokens and persist/restore\n"
+            "exact original UTF-8 bytes in a content-addressed directory."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    compacting.add_argument("--input-file", default=None, help="input file to compact (default: stdin)")
+    compacting.add_argument("--cas-dir", default=None, help="directory to store or read SHA-256 verified raw bytes")
+    compacting.add_argument("--canonicalize-kv", action="store_true", help="canonicalize volatile pytest paths, durations, timestamps, and hex addresses")
+    compacting.add_argument("--restore", default=None, metavar="SHA256", help="restore exact raw output from --cas-dir by sha256")
+    compacting.add_argument("--max-pass-exemplars", type=int, default=3, help="leading PASSED/setup exemplars retained per run (default: 3)")
+    compacting.add_argument("--max-array-exemplars", type=int, default=3, help="head/tail exemplars retained per homogeneous JSON array (default: 3)")
     for command in (sync, mapping, slicing, impact, flow, delta, routing):
         command.add_argument("--format", choices=("json", "markdown", "xml", "hybrid"), default="json", help="output representation (default: json)")
     args = parser.parse_args(argv)
+    if args.cmd == "compact-output":
+        from .output_compactor import compact_tool_output, restore_tool_output
+
+        if args.restore is not None:
+            if not args.cas_dir:
+                parser.error("--restore requires --cas-dir")
+            if args.input_file is not None:
+                parser.error("--restore cannot be combined with --input-file")
+            try:
+                restored = restore_tool_output(Path(args.cas_dir), args.restore)
+            except (ValueError, OSError) as exc:
+                parser.exit(2, f"codegraph-slicer: {type(exc).__name__}: {exc}\n")
+            sys.stdout.write(restored)
+            return 0
+        try:
+            if args.input_file is not None:
+                raw_payload = Path(args.input_file).read_bytes()
+            elif hasattr(sys.stdin, "buffer"):
+                raw_payload = sys.stdin.buffer.read()
+            else:
+                raw_payload = sys.stdin.read()
+            compacted_text = compact_tool_output(
+                raw_payload,
+                cas_dir=Path(args.cas_dir) if args.cas_dir else None,
+                max_pass_exemplars=args.max_pass_exemplars,
+                max_array_exemplars=args.max_array_exemplars,
+                canonicalize_kv=args.canonicalize_kv,
+            )
+        except (ValueError, OSError) as exc:
+            parser.exit(2, f"codegraph-slicer: {type(exc).__name__}: {exc}\n")
+        sys.stdout.write(compacted_text)
+        return 0
     if args.cmd == "delta" and args.edge_sample_limit is not None and args.edge_sample_limit < 1:
         parser.error("--edge-sample-limit must be at least 1")
     if args.cmd == "slice" and args.include_imports and not args.outline:
@@ -1188,6 +1240,7 @@ def main(argv=None):
                 opening_db = False
                 result = compute_delta(
                     base, head, args.forbid_import, selected_tests=args.selected_test,
+                    changed_paths=args.changed_path,
                     _earliest_edge_lines=use_v2,
                 )
                 render_budget = _render_budget_estimator(args.format)
@@ -1289,6 +1342,7 @@ def main(argv=None):
                         target_mode=args.target_mode,
                         dedup_session=args.dedup_session_id or args.dedup_session,
                         contracts=True if args.contracts else None,
+                        max_subtype_fanout=args.max_subtype_fanout,
                         provider=provider,
                     )
             else:
@@ -1359,6 +1413,7 @@ def main(argv=None):
                         unknown_boundary_limit=args.unknown_boundaries,
                         max_tokens=args.max_tokens, database=args.db, output_format=args.format,
                         render_estimator=_render_budget_estimator(args.format),
+                        changed_paths=args.changed_path,
                     )
                 elif args.cmd == "route":
                     if not args.snapshot:
@@ -1383,6 +1438,7 @@ def main(argv=None):
                             target_mode=args.target_mode,
                             dedup_session=args.dedup_session_id or args.dedup_session,
                             contracts=True if args.contracts else None,
+                            max_subtype_fanout=args.max_subtype_fanout,
                         )
         if args.format == "markdown":
             rendered = _markdown(result)

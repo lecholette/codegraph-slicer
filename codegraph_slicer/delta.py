@@ -1,7 +1,13 @@
 """Static graph differences; test reachability never asserts tests were executed."""
 
 from dataclasses import dataclass
-from .ast_extractor import CodeGraphError, is_test_path, plain_target
+import json
+from .ast_extractor import (
+    CodeGraphError,
+    is_fallback_config_or_native_path,
+    is_test_path,
+    plain_target,
+)
 from .slicer import rendered_tokens
 
 
@@ -18,6 +24,9 @@ class DeltaReport:
     test_coverage: list
     test_gap_note: str
     raw: dict
+    module_init_side_effect: bool = False
+    full_suite_fallback_required: bool = False
+    fallback_reasons: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, result: dict) -> "DeltaReport":
@@ -35,6 +44,11 @@ class DeltaReport:
             test_coverage=list(result["test_coverage"]),
             test_gap_note=str(result["test_gap_note"]),
             raw=dict(result),
+            module_init_side_effect=bool(result.get("module_init_side_effect", False)),
+            full_suite_fallback_required=bool(
+                result.get("full_suite_fallback_required", False)
+            ),
+            fallback_reasons=tuple(result.get("fallback_reasons", ())),
         )
 
 
@@ -105,6 +119,7 @@ def compute_delta(
     boundary_rules=(),
     *,
     selected_tests=(),
+    changed_paths=(),
     cx_threshold=10,
     fan_out_threshold=10,
     _earliest_edge_lines=False,
@@ -115,6 +130,7 @@ def compute_delta(
             head_store,
             boundary_rules,
             selected_tests=selected_tests,
+            changed_paths=changed_paths,
             cx_threshold=cx_threshold,
             fan_out_threshold=fan_out_threshold,
             _earliest_edge_lines=_earliest_edge_lines,
@@ -127,6 +143,7 @@ def _compute_delta_in_snapshot(
     boundary_rules=(),
     *,
     selected_tests=(),
+    changed_paths=(),
     cx_threshold=10,
     fan_out_threshold=10,
     _earliest_edge_lines=False,
@@ -255,6 +272,50 @@ def _compute_delta_in_snapshot(
             )
             if not evidence:
                 gaps.add(sid)
+
+    def _side_effects_by_module(store) -> dict[str, tuple[str, ...]]:
+        grouped: dict[str, list[str]] = {}
+        for r in store.rows(
+            "SELECT source_id,target_id FROM raw_edges "
+            "WHERE kind='MODULE_SIDE_EFFECT' ORDER BY source_id,line,target_id"
+        ):
+            grouped.setdefault(r["source_id"], []).append(r["target_id"])
+        return {k: tuple(v) for k, v in grouped.items()}
+
+    base_se = _side_effects_by_module(base_store)
+    head_se = _side_effects_by_module(head_store)
+    changed_se_mods = sorted(
+        msid
+        for msid in (set(base_se) | set(head_se))
+        if base_se.get(msid, ()) != head_se.get(msid, ())
+    )
+
+    def _fallback_files_map(store) -> dict[str, str] | None:
+        rows = store.rows(
+            "SELECT value FROM metadata WHERE key='fallback_files'"
+        )
+        if not rows:
+            return None
+        return json.loads(rows[0]["value"])
+
+    fallback_paths_changed: set[str] = {
+        p.split(":", 1)[0].replace("\\", "/").strip()
+        for p in changed_paths
+        if is_fallback_config_or_native_path(p)
+    }
+    base_fb = _fallback_files_map(base_store)
+    head_fb = _fallback_files_map(head_store)
+    if base_fb is not None and head_fb is not None:
+        for fpath in set(base_fb) | set(head_fb):
+            if base_fb.get(fpath) != head_fb.get(fpath):
+                fallback_paths_changed.add(fpath)
+
+    fallback_reasons = [f"module_init_side_effect:{m}" for m in changed_se_mods] + [
+        f"non_py_config_or_native_path:{p}" for p in sorted(fallback_paths_changed)
+    ]
+    module_init_side_effect = bool(changed_se_mods)
+    full_suite_fallback_required = bool(fallback_reasons)
+
     return {
         "added_edges": [
             [*e, head_edges[e]] for e in sorted(head_edges.keys() - base_edges.keys())
@@ -275,6 +336,10 @@ def _compute_delta_in_snapshot(
         ],
         "test_coverage": coverage,
         "test_gap_note": "Static TESTS reachability and changed/selected source only; no execution or behavioral coverage is claimed.",
+        "module_init_side_effect": module_init_side_effect,
+        "module_init_side_effects": changed_se_mods,
+        "full_suite_fallback_required": full_suite_fallback_required,
+        "fallback_reasons": fallback_reasons,
     }
 
 
@@ -324,6 +389,10 @@ def summarize_delta(
         summary["complexity_threshold_exceeded"] = sum(
             1 for item in report.complexity_drift if item.get("threshold_exceeded")
         )
+    if report.full_suite_fallback_required or report.module_init_side_effect:
+        summary["module_init_side_effect"] = report.module_init_side_effect
+        summary["full_suite_fallback_required"] = report.full_suite_fallback_required
+        summary["fallback_reasons"] = list(report.fallback_reasons)
     if full:
         payload = dict(report.raw)
         payload["import_changes"] = imports
@@ -332,6 +401,10 @@ def summarize_delta(
         payload["test_selection_note"] = summary["test_selection_note"]
     else:
         payload = {"summary": summary, "omitted": dict(counts)}
+        if report.full_suite_fallback_required or report.module_init_side_effect:
+            payload["module_init_side_effect"] = report.module_init_side_effect
+            payload["full_suite_fallback_required"] = report.full_suite_fallback_required
+            payload["fallback_reasons"] = list(report.fallback_reasons)
         payload["omitted"]["added_edges"] = counts["added_edges"]
         payload["omitted"]["removed_edges"] = counts["removed_edges"]
         priority = (
@@ -477,6 +550,12 @@ def project_delta_v2(
         "test_selection": "selected" if selected_tests else "none_selected",
         "test_gap_note": result["test_gap_note"],
     }
+    if result.get("full_suite_fallback_required") or result.get("module_init_side_effect"):
+        payload["module_init_side_effect"] = bool(result.get("module_init_side_effect"))
+        payload["full_suite_fallback_required"] = bool(
+            result.get("full_suite_fallback_required")
+        )
+        payload["fallback_reasons"] = list(result.get("fallback_reasons", ()))
     payload = _with_serialized_tokens(payload)
     while (
         payload["serialized_tokens"] > max_tokens

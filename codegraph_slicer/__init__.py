@@ -16,6 +16,9 @@ from .flow import UnsupportedFlowError as UnsupportedFlowError
 from .flow import analyze_flow as analyze_flow
 from .flow import slice_flow as slice_flow
 from .flow_query import query_flow as query_flow
+from .output_compactor import canonicalize_kv_prefix_text as canonicalize_kv_prefix_text
+from .output_compactor import compact_tool_output as compact_tool_output
+from .output_compactor import restore_tool_output as restore_tool_output
 from .pagerank import UnknownSeedError as UnknownSeedError
 from .pagerank import build_repo_map as build_repo_map
 from .pagerank import rank as rank

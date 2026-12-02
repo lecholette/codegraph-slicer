@@ -427,6 +427,7 @@ def lazy_slice_context(
     target_mode: str = "full",
     dedup_session: bool | str = False,
     contracts: bool | None = None,
+    max_subtype_fanout: int = 16,
     provider: SourceProvider | None = None,
 ):
     store, coverage = _populate_lazy_store(
@@ -448,6 +449,7 @@ def lazy_slice_context(
             target_mode=target_mode,
             dedup_session=dedup_session,
             contracts=contracts,
+            max_subtype_fanout=max_subtype_fanout,
         )
         result["coverage"] = coverage
         if wrapped is not None:

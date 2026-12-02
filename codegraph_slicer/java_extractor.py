@@ -506,7 +506,12 @@ def extract_java_file(
         )
         if scope:
             edges.append(Edge(f"{module}.{qualname}", sid, "ALIAS", 0))
-        if node.type == "interface_declaration":
+        type_mods = child_of_type(node, "modifiers")
+        is_abs_class = node.type == "class_declaration" and type_mods is not None and any(
+            c.type == "abstract" or node_text(data, c) == "abstract"
+            for c in type_mods.children
+        )
+        if node.type == "interface_declaration" or is_abs_class:
             edges.append(Edge(sid, "*", "ABC_METHOD", 0))
 
         superclass_target: str | None = None
@@ -726,6 +731,7 @@ def extract_java_file(
                     resolved_t = resolve_type_ref(base_t, enclosing_types)
                     if resolved_t:
                         emit(sid, resolved_t, "CALLS", start_line(desc), in_test)
+                        edges.append(Edge(sid, resolved_t, "INSTANTIATES", start_line(desc)))
                         if resolved_t == class_sid and base_t in own_methods:
                             ctor_args = _extract_call_args(child_of_type(desc, "argument_list"))
                             for ct in _select_overload_targets(
