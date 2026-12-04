@@ -571,6 +571,121 @@ _JSDOC_TYPE_RE = re.compile(r"@type\s+\{([^}]+)\}")
 
 
 _TS_PROPERTY_MODIFIERS = {"accessibility_modifier", "readonly", "override_modifier"}
+_TS_ELEMENT_CONTAINERS = {
+    "Array",
+    "ReadonlyArray",
+    "Iterable",
+    "Iterator",
+    "Set",
+    "ReadonlySet",
+    "List",
+    "Collection",
+    "Sequence",
+}
+
+
+def _ts_element_type_name(data: bytes, node, memo=None) -> str | None:
+    """Element type for `T[]`, `Array<T>`, `Iterable<T>`, etc. (memoized recursion)."""
+    if node is None:
+        return None
+    if memo is None:
+        memo = {}
+    if node.id in memo:
+        return memo[node.id]
+    result = _ts_element_type_name_uncached(data, node, memo)
+    memo[node.id] = result
+    return result
+
+
+def _ts_first_element(data: bytes, node, memo) -> str | None:
+    for child in node.children:
+        if child.type == ":":
+            continue
+        found = _ts_element_type_name(data, child, memo)
+        if found is not None:
+            return found
+    return None
+
+
+def _ts_generic_element(data: bytes, node) -> str | None:
+    ident = child_of_type(node, "type_identifier", "nested_type_identifier", "identifier")
+    if ident is None or node_text(data, ident) not in _TS_ELEMENT_CONTAINERS:
+        return None
+    targs = child_of_type(node, "type_arguments")
+    if targs is None:
+        return None
+    for arg in targs.children:
+        if arg.type not in {"<", ">", ","}:
+            return _base_ts_type_name(data, arg)
+    return None
+
+
+def _ts_element_type_name_uncached(data: bytes, node, memo) -> str | None:
+    if node.type in {"type_annotation", "union_type"}:
+        return _ts_first_element(data, node, memo)
+    if node.type == "array_type":
+        elem = child_of_type(
+            node, "type_identifier", "nested_type_identifier", "identifier", "generic_type"
+        )
+        return _base_ts_type_name(data, elem)
+    if node.type == "generic_type":
+        return _ts_generic_element(data, node)
+    return None
+
+
+_TS_ELEM_PREFIX = "__elem__"
+
+
+def _ts_bind_elem_type(local_types: dict[str, str], name: str, data: bytes, ann) -> None:
+    """Record the element type of an annotated array/iterable binding."""
+    elem = _ts_element_type_name(data, ann)
+    if elem is not None:
+        local_types[f"{_TS_ELEM_PREFIX}{name}"] = elem
+
+
+def _ts_iterable_elem(data: bytes, iterable, local_types: dict[str, str]) -> str | None:
+    if iterable is not None and iterable.type == "identifier":
+        direct = local_types.get(f"{_TS_ELEM_PREFIX}{node_text(data, iterable)}")
+        if direct is not None:
+            return direct
+    return None
+
+
+def _ts_bind_local_elem_types(data: bytes, root_node, local_types: dict[str, str]) -> None:
+    """Record element types of annotated local array/iterable declarations."""
+    for desc in scoped_descendants(root_node, {*_TS_TYPE_NODES, *_TS_FUNCTION_NODES}):
+        if desc.type not in {"lexical_declaration", "variable_declaration"}:
+            continue
+        for decl in desc.children:
+            if decl.type != "variable_declarator":
+                continue
+            vident = child_of_type(decl, "identifier")
+            if vident is not None:
+                elem = _ts_element_type_name(data, child_of_type(decl, "type_annotation"))
+                if elem is not None:
+                    local_types[f"{_TS_ELEM_PREFIX}{node_text(data, vident)}"] = elem
+
+
+def _ts_bind_for_of_types(data: bytes, root_node, local_types: dict[str, str]) -> None:
+    """Bind `for (const x of xs)` loop variables to the iterable's element type."""
+    for desc in scoped_descendants(root_node, {*_TS_TYPE_NODES, *_TS_FUNCTION_NODES}):
+        if desc.type != "for_in_statement":
+            continue
+        of_idx = next(
+            (i for i, child in enumerate(desc.children) if child.type in {"of", "in"}),
+            None,
+        )
+        if of_idx is None:
+            continue
+        ident = next(
+            (child for child in desc.children[:of_idx] if child.type == "identifier"),
+            None,
+        )
+        iterable = desc.children[of_idx + 1] if of_idx + 1 < len(desc.children) else None
+        if ident is None or iterable is None:
+            continue
+        elem = _ts_iterable_elem(data, iterable, local_types)
+        local_types[node_text(data, ident)] = elem or "?"
 
 
 def _ts_type_decl_name(data: bytes, node) -> str | None:
@@ -619,6 +734,24 @@ def _ts_member_field_names(data: bytes, member) -> set[str]:
     return set()
 
 
+def _ts_member_field_types(data: bytes, member) -> dict[str, str]:
+    """Declared field/param-property name -> base type name for one class member."""
+    out: dict[str, str] = {}
+    if member.type in {"public_field_definition", "property_signature"}:
+        pident = child_of_type(
+            member, "property_identifier", "private_property_identifier", "identifier"
+        )
+        base = _base_ts_type_name(data, child_of_type(member, "type_annotation"))
+        if pident is not None and base is not None:
+            out[node_text(data, pident)] = base
+        return out
+    for param, pident in _ts_param_property_idents(data, member):
+        base = _base_ts_type_name(data, child_of_type(param, "type_annotation"))
+        if base is not None:
+            out[node_text(data, pident)] = base
+    return out
+
+
 def _ts_member_field_symbols(data: bytes, member, class_sid: str, lines) -> dict:
     names = _ts_member_field_names(data, member)
     if not names:
@@ -658,9 +791,12 @@ def _ts_walk_type_decls(root):
             stack.extend(member for member in reversed(body.children))
 
 
-def _ts_field_index(data: bytes, root, module: str, lines) -> tuple[dict[str, set[str]], list]:
-    """Field names per class and field symbols for the file."""
+def _ts_field_index(
+    data: bytes, root, module: str, lines
+) -> tuple[dict[str, set[str]], dict[str, dict[str, str]], list]:
+    """Field names, declared field types per class, and field symbols for the file."""
     field_names: dict[str, set[str]] = {}
+    field_types: dict[str, dict[str, str]] = {}
     field_symbols: dict = {}
     for node, body in _ts_walk_type_decls(root):
         name = _ts_type_decl_name(data, node)
@@ -668,16 +804,20 @@ def _ts_field_index(data: bytes, root, module: str, lines) -> tuple[dict[str, se
             continue
         class_sid = f"{module}:{name}"
         names = set(field_names.get(class_sid, ()))
+        types = dict(field_types.get(class_sid, {}))
         for member in body.children:
             names |= _ts_member_field_names(data, member)
+            types.update(_ts_member_field_types(data, member))
             field_symbols.update(_ts_member_field_symbols(data, member, class_sid, lines))
         field_names[class_sid] = names
-    return field_names, list(field_symbols.values())
+        field_types[class_sid] = types
+    return field_names, field_types, list(field_symbols.values())
 
 
 def _ts_write_target_ids(desc) -> set[int]:
     if desc.type in {"assignment_expression", "augmented_assignment_expression"} and desc.children:
-        return {node.id for node in descendants(desc.children[0])}
+        # Only the outermost lvalue is written; `a.b.c = x` still reads `a.b`.
+        return {desc.children[0].id}
     if desc.type == "update_expression":
         return {node.id for node in descendants(desc)}
     if desc.type == "variable_declarator" and desc.children:
@@ -685,32 +825,90 @@ def _ts_write_target_ids(desc) -> set[int]:
     return set()
 
 
-def _ts_member_receiver_sid(obj, data: bytes, field_types, resolve_ref) -> str | None:
-    inner_prop = child_of_type(obj, "property_identifier", "private_property_identifier")
-    inner_obj = obj.children[0] if obj.children else None
-    if inner_prop is None or inner_obj is None or inner_obj.type != "this":
-        return None
-    declared = field_types.get(node_text(data, inner_prop))
-    return resolve_ref(declared) if declared else None
+_TS_BAD_DECLARED = {"?", "__unannotated__", "__closure__"}
 
 
-def _ts_name_receiver_sid(obj, data: bytes, field_types, local_types, resolve_ref) -> str | None:
-    rname = node_text(data, obj)
-    declared = local_types.get(rname) or field_types.get(rname)
-    if not declared or declared in {"?", "__unannotated__", "__closure__"}:
-        return None
-    if declared.startswith("__ret__"):
-        return None
+def _ts_owner_from_declared(declared, resolve_ref, field_names_by_sid, field_types_by_sid):
+    if not declared or declared in _TS_BAD_DECLARED or declared.startswith("__ret__"):
+        return None, None, None
     resolved = resolve_ref(declared)
-    return None if resolved.startswith("?") else resolved
+    if resolved.startswith("?"):
+        return None, None, None
+    return resolved, field_names_by_sid.get(resolved), field_types_by_sid.get(resolved)
 
 
-def _ts_read_receiver_sid(obj, data: bytes, field_types, local_types, resolve_ref) -> str | None:
-    if obj.type == "member_expression":
-        return _ts_member_receiver_sid(obj, data, field_types, resolve_ref)
+def _ts_chain_receiver_type(obj, ctx, memo, depth):
+    data = ctx[0]
+    resolve_ref = ctx[6]
+    field_names_by_sid = ctx[4]
+    field_types_by_sid = ctx[5]
+    prop = child_of_type(obj, "property_identifier", "private_property_identifier")
+    inner = obj.children[0] if obj.children else None
+    if prop is None or inner is None:
+        return None, None, None
+    inner_types = _ts_expr_type_key(inner, ctx, memo, depth + 1)[2]
+    if inner_types is None:
+        return None, None, None
+    declared = inner_types.get(node_text(data, prop))
+    return _ts_owner_from_declared(
+        declared, resolve_ref, field_names_by_sid, field_types_by_sid
+    )
+
+
+def _ts_expr_type_key_uncached(obj, ctx, memo, depth):
+    data = ctx[0]
+    class_sid = ctx[1]
+    field_types = ctx[2]
+    local_types = ctx[3]
+    field_names_by_sid = ctx[4]
+    field_types_by_sid = ctx[5]
+    resolve_ref = ctx[6]
     if obj.type == "identifier":
-        return _ts_name_receiver_sid(obj, data, field_types, local_types, resolve_ref)
-    return None
+        rname = node_text(data, obj)
+        declared = local_types.get(rname) or field_types.get(rname)
+        if not declared and rname[:1].isupper():
+            declared = rname
+        return _ts_owner_from_declared(
+            declared, resolve_ref, field_names_by_sid, field_types_by_sid
+        )
+    if obj.type == "this":
+        names = set(field_names_by_sid.get(class_sid, ())) | set(field_types)
+        types = {**field_types_by_sid.get(class_sid, {}), **field_types}
+        return class_sid, names, types
+    if obj.type == "member_expression":
+        return _ts_chain_receiver_type(obj, ctx, memo, depth)
+    if obj.type == "new_expression":
+        ctor = child_of_type(obj, "identifier", "type_identifier", "member_expression")
+        declared = node_text(data, ctor) if ctor is not None else None
+        return _ts_owner_from_declared(
+            declared, resolve_ref, field_names_by_sid, field_types_by_sid
+        )
+    if obj.type in {
+        "parenthesized_expression",
+        "non_null_expression",
+        "as_expression",
+        "satisfies_expression",
+    }:
+        inner = next(
+            (child for child in obj.children if child.type not in {"(", ")", "!", "as", "satisfies"}),
+            None,
+        )
+        return _ts_expr_type_key(inner, ctx, memo, depth + 1)
+    return None, None, None
+
+
+def _ts_expr_type_key(obj, ctx, memo=None, depth=0):
+    """Resolved type key and declared field maps for an expression, via memoized recursion."""
+    if obj is None or depth > 32:
+        return None, None, None
+    if memo is None:
+        memo = {}
+    cached = memo.get(obj.id)
+    if cached is not None:
+        return cached
+    result = _ts_expr_type_key_uncached(obj, ctx, memo, depth)
+    memo[obj.id] = result
+    return result
 
 
 def _ts_is_call_callee(node) -> bool:
@@ -723,44 +921,30 @@ def _ts_is_call_callee(node) -> bool:
     )
 
 
-def _ts_read_edge_for_node(
-    node, write_ids, class_sid, data, field_types, local_types, field_names_by_sid, resolve_ref
-) -> tuple[str, int] | None:
+def _ts_read_edge_for_node(node, write_ids, ctx) -> tuple[str, int] | None:
     if node.type != "member_expression" or node.id in write_ids:
         return None
     if _ts_is_call_callee(node):
         return None
+    data = ctx[0]
     prop = child_of_type(node, "property_identifier", "private_property_identifier")
     obj = node.children[0] if node.children else None
     if prop is None or obj is None:
         return None
     fname = node_text(data, prop)
-    owner_sid = class_sid if obj.type == "this" else _ts_read_receiver_sid(
-        obj, data, field_types, local_types, resolve_ref
-    )
-    if owner_sid and fname in field_names_by_sid.get(owner_sid, ()):
-        return (f"{owner_sid}.{fname}", start_line(node))
-    return None
+    key, names, _ = _ts_expr_type_key(obj, ctx)
+    if not key or (names is not None and fname not in names):
+        return None
+    return (f"{key}.{fname}", start_line(node))
 
 
-def _ts_read_edges(
-    root_node, owner_sid, class_sid, data, field_types, local_types, field_names_by_sid, resolve_ref
-) -> list:
+def _ts_read_edges(root_node, owner_sid, ctx) -> list:
     write_ids: set[int] = set()
     for desc in scoped_descendants(root_node, _TS_TYPE_NODES):
         write_ids |= _ts_write_target_ids(desc)
     out = []
     for desc in scoped_descendants(root_node, _TS_TYPE_NODES):
-        found = _ts_read_edge_for_node(
-            desc,
-            write_ids,
-            class_sid,
-            data,
-            field_types,
-            local_types,
-            field_names_by_sid,
-            resolve_ref,
-        )
+        found = _ts_read_edge_for_node(desc, write_ids, ctx)
         if found is not None:
             out.append(Edge(owner_sid, found[0], "READS", found[1]))
     return out
@@ -778,7 +962,9 @@ def extract_typescript_file(
     lines = split_source_lines(text)
     file_is_test = is_test_path(path)
     aliases_cfg = path_aliases or {}
-    field_names_by_sid, field_symbols = _ts_field_index(data, root, module, lines)
+    field_names_by_sid, field_types_by_sid, field_symbols = _ts_field_index(
+        data, root, module, lines
+    )
 
     symbols: list[Symbol] = []
     symbol_index: dict[str, int] = {}
@@ -1381,6 +1567,8 @@ def extract_typescript_file(
         if body_node is None:
             return
         _collect_scope_bindings(body_node, local_types)
+        _ts_bind_local_elem_types(data, body_node, local_types)
+        _ts_bind_for_of_types(data, body_node, local_types)
         for desc in scoped_descendants(
             body_node,
             {*_TS_TYPE_NODES, *_TS_FUNCTION_NODES},
@@ -1461,6 +1649,7 @@ def extract_typescript_file(
                                             base_t = f"__ret__{resolve_ref(lt)}.{mname}"
                     if vident is not None:
                         local_types[node_text(data, vident)] = base_t or "?"
+                        _ts_bind_elem_type(local_types, node_text(data, vident), data, tann)
             elif desc.type == "new_expression":
                 ctor = child_of_type(
                     desc, "identifier", "type_identifier", "member_expression"
@@ -1499,12 +1688,15 @@ def extract_typescript_file(
             _ts_read_edges(
                 body_node,
                 owner_sid,
-                class_sid,
-                data,
-                field_types,
-                local_types,
-                field_names_by_sid,
-                resolve_ref,
+                (
+                    data,
+                    class_sid,
+                    field_types,
+                    local_types,
+                    field_names_by_sid,
+                    field_types_by_sid,
+                    resolve_ref,
+                ),
             )
         )
 
@@ -1677,6 +1869,7 @@ def extract_typescript_file(
                     pname = node_text(data, pident)
                     eff_t = base_t or jparams.get(pname)
                     local_types[pname] = eff_t or ("?" if tann is not None else "__unannotated__")
+                    _ts_bind_elem_type(local_types, pname, data, tann)
                     is_prop = any(
                         c.type in {"accessibility_modifier", "readonly", "override_modifier"}
                         for c in param.children

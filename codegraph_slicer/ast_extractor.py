@@ -307,13 +307,29 @@ def _py_field_symbols(field_decls, lines: list[str]) -> list[Symbol]:
     return out
 
 
-def _py_record_attribute_read(node, expr_types, edge_sink, owner_fn, class_field_names) -> None:
+def _py_is_class_reference(owner: str) -> bool:
+    """True for an imported dotted/import-tagged class reference (not a module)."""
+    if not owner or owner.endswith(MODULE_END):
+        return False
+    simple = owner.rsplit("|", 1)[-1].rsplit(".", 1)[-1]
+    return bool(simple) and simple[0].isupper() and ("|" in owner or ":" in owner)
+
+
+def _py_record_attribute_read(
+    node, expr_types, edge_sink, owner_fn, class_field_names, allow_cross_file=False
+) -> None:
     """Emit a READS edge for a loaded attribute whose receiver type owns that field."""
     if not isinstance(node.ctx, ast.Load):
         return
     for owner in expr_types(node.value):
         names = class_field_names.get(owner)
-        if names is None or node.attr not in names:
+        if names is None:
+            # Imported class: field declarations live in another file, so trust the
+            # access unless it is a call callee (method access) or a private name.
+            if allow_cross_file and not node.attr.startswith("_") and _py_is_class_reference(owner):
+                edge_sink.append(Edge(owner_fn(), f"{owner}.{node.attr}", "READS", node.lineno))
+            continue
+        if node.attr not in names:
             continue
         edge_sink.append(Edge(owner_fn(), f"{owner}.{node.attr}", "READS", node.lineno))
 
@@ -862,10 +878,16 @@ def extract_file(
     class Visitor(ast.NodeVisitor):
         def __init__(self, class_field_names):
             self.class_field_names = class_field_names
+            self._call_callees: set[int] = set()
 
         def visit_Attribute(self, node):
             _py_record_attribute_read(
-                node, _expr_types, edges, owner, self.class_field_names
+                node,
+                _expr_types,
+                edges,
+                owner,
+                self.class_field_names,
+                allow_cross_file=id(node) not in self._call_callees,
             )
             self.generic_visit(node)
 
@@ -1269,7 +1291,9 @@ def extract_file(
                     arg_ref = reference(arg)
                     if not arg_ref.startswith("?") and arg_ref in local_function_sids:
                         emit(arg_ref, "CALLS", getattr(arg, "lineno", node.lineno))
+            self._call_callees.add(id(node.func))
             self.generic_visit(node)
+            self._call_callees.discard(id(node.func))
 
         def visit_Constant(self, node):
             if (
