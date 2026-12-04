@@ -8,7 +8,7 @@ from codegraph_slicer import (
     slice_context,
 )
 from codegraph_slicer.ast_extractor import is_test_path
-from codegraph_slicer.lazy_slicer import lazy_slice_context
+from codegraph_slicer.lazy_slicer import _resolve_head_to_path, _resolve_target_to_paths, lazy_slice_context
 from codegraph_slicer.slicer import query_call_impact
 
 
@@ -365,6 +365,46 @@ public class Holder {
     assert ("N.B:User", "N.A:Foo") in rows
 
 
+def test_csharp_lone_generic_type_is_anchorable_by_source_name(tmp_path):
+    # R1: arity only disambiguates `Foo` from `Foo<T>` in one scope. A lone
+    # generic type keeps its source name in ids, so source-name anchors resolve.
+    root = tmp_path / "repo"
+    _write(
+        root,
+        {
+            "src/App/Repo.cs": "namespace App;\npublic class Repo<T> {\n"
+            "    public void Save(T i) { }\n"
+            "    public class Page<U> { public void Next() { } }\n}\n",
+            "src/App/Use.cs": "namespace App;\npublic class Use {\n"
+            "    private Repo<int> r;\n"
+            "    public void Run() { r.Save(1); new Repo<string>(); }\n}\n",
+        },
+    )
+    anchors = {
+        "Repo.Save": "App.Repo:Repo.Save",
+        "App.Repo.Save": "App.Repo:Repo.Save",
+        "src/App/Repo.cs:Repo.Save": "App.Repo:Repo.Save",
+        "App.Repo": "App.Repo:Repo",
+        "src/App/Repo.cs:Repo.Page.Next": "App.Repo:Repo.Page.Next",
+    }
+    with GraphStore(tmp_path / "g.sqlite") as store:
+        store.sync_workspace(root)
+        edges = {
+            (r["source_id"], r["target_id"], r["kind"])
+            for r in store.rows("SELECT source_id,target_id,kind FROM edges")
+        }
+        for anchor, sid in anchors.items():
+            res = slice_context(store, [anchor], max_tokens=4000)
+            assert [d["symbol"] for d in res["sections"]["target_implementations"]] == [sid], anchor
+    # Cross-file `Repo<int>` references still bind by arity to the generic type.
+    assert ("App.Use:Use", "App.Repo:Repo", "USES_TYPE") in edges
+    assert ("App.Use:Use.Run", "App.Repo:Repo.Save", "CALLS") in edges
+    assert ("App.Use:Use.Run", "App.Repo:Repo", "CALLS") in edges
+    for anchor, sid in anchors.items():
+        lazy = lazy_slice_context(root, [anchor], max_tokens=4000)
+        assert [d["symbol"] for d in lazy["sections"]["target_implementations"]] == [sid], anchor
+
+
 def test_csharp_partial_class_calls_resolve_across_parts(tmp_path):
     root = tmp_path / "repo"
     _write(
@@ -613,6 +653,156 @@ public class C {
     assert ("N.C:Other.Run", 12) not in by_line
 
 
+def test_csharp_lambda_parameters_are_locals_of_the_lambda_body():
+    # Every lambda and anonymous-method parameter shape binds a local for the
+    # body: typed params resolve their member calls, untyped ones (including the
+    # lone `x => ...`) are unknown receivers, not static calls on a type `x`.
+    # The parameter ends with the lambda: the later `w.Spin()` is not a Widget call.
+    src = b"""namespace N {
+public class Widget { public void Spin() {} }
+public class C {
+  public void M(System.Collections.Generic.List<Widget> xs) {
+    xs.ForEach((Widget w) => w.Spin());
+    xs.Select(x => x.Foo());
+    xs.Select((a, b) => a.Bar());
+    Run(delegate(Widget d) { d.Spin(); });
+    w.Spin();
+  }
+}
+}
+"""
+    analysis = extract_file("N/C.cs", src)
+    by_line = {(e.target, e.line) for e in analysis.edges if e.kind == "CALLS" and e.source == "N.C:C.M"}
+    assert ("N.C:Widget.Spin", 5) in by_line
+    assert ("?x.Foo", 6) in by_line
+    assert ("N.C|x.Foo", 6) not in by_line
+    assert ("?a.Bar", 7) in by_line
+    assert ("N.C:Widget.Spin", 8) in by_line
+    assert ("N.C:Widget.Spin", 9) not in by_line
+    uses = {(e.target, e.line) for e in analysis.edges if e.kind == "USES_TYPE" and e.source == "N.C:C.M"}
+    assert {("N.C:Widget", 5), ("N.C:Widget", 8)} <= uses
+
+
+_RECEIVER_SHAPES_SRC = b"""using System.Collections.Generic;
+namespace N {
+public class Base { public void Hello() {} }
+public class Repo { public void Save() {} }
+public class Svc : Base {
+  private string name;
+  private Repo repo;
+  public Svc() {}
+  public Svc(int n) {}
+  public void Put(decimal d) {}
+  public void Put(Repo r) {}
+  public void Put(char c) {}
+  public void Put(float f) {}
+  public void M(Repo r) {
+    base.Hello();
+    String.Join(",", name);
+    System.Console.WriteLine();
+    name.Trim();
+    r.Holder.Save();
+    var s = new Svc(5);
+    repo?.Save();
+    Put(1.5m);
+    Put(new Repo());
+    Put('x');
+    Put(2.0f);
+    Put(Compute());
+    Put(r);
+  }
+}
+public class Kid(Repo r) : Base(r) { }
+public class Bag : List<Repo> { }
+public class Solo {
+  public static Solo Make() { return new Solo(); }
+  public void G<T>(T item, string s) { Math.Clamp(1, 0, 2); item.Foo(); s.Foo(); }
+}
+}
+"""
+
+
+def _calls_by_line(analysis, source: str) -> dict[int, set[str]]:
+    out: dict[int, set[str]] = {}
+    for e in analysis.edges:
+        if e.kind == "CALLS" and e.source == source:
+            out.setdefault(e.line, set()).add(e.target)
+    return out
+
+
+def test_csharp_member_call_receiver_shapes():
+    analysis = extract_file("N/C.cs", _RECEIVER_SHAPES_SRC)
+    calls = _calls_by_line(analysis, "N.C:Svc.M")
+    assert calls[15] == {"N.C:Base.Hello"}
+    # Framework receivers (a builtin type name, System.*, a builtin-typed field)
+    # are not project calls.
+    assert 16 not in calls and 17 not in calls and 18 not in calls
+    # A chained receiver with an unknown head stays an unresolved receiver call.
+    assert calls[19] == {"?r.Holder.Save"}
+    # `new` of the enclosing type also calls the argument-matched constructor.
+    assert calls[20] == {"N.C:Svc", "N.C:Svc.Svc#2"}
+    assert calls[21] == {"N.C:Repo.Save"}
+    # A primary-constructor base and a generic base's type arguments.
+    assert ("N.C:Kid", "N.C:Base") in _edges(analysis, "INHERITS")
+    uses = _edges(analysis, "USES_TYPE")
+    assert ("N.C:Kid", "N.C:Repo") in uses and ("N.C:Bag", "N.C:Repo") in uses
+
+
+def test_csharp_same_type_call_selects_overload_by_literal_and_construction_argument():
+    calls = _calls_by_line(extract_file("N/C.cs", _RECEIVER_SHAPES_SRC), "N.C:Svc.M")
+    assert calls[22] == {"N.C:Svc.Put"}  # 1.5m is decimal
+    assert calls[23] == {"N.C:Repo", "N.C:Svc.Put#2"}  # new Repo()
+    assert calls[24] == {"N.C:Svc.Put#3"}  # 'x' is char
+    assert calls[25] == {"N.C:Svc.Put#4"}  # 2.0f is float
+    # An argument of unknown type keeps every same-arity overload; the bare
+    # call it makes falls back to the base class.
+    assert calls[26] == {"N.C:Svc.Put", "N.C:Svc.Put#2", "N.C:Svc.Put#3", "N.C:Svc.Put#4", "N.C:Base.Compute"}
+    assert calls[27] == {"N.C:Svc.Put#2"}  # r is a Repo parameter
+
+
+def test_csharp_construction_and_calls_on_builtin_or_type_parameter_receivers():
+    analysis = extract_file("N/C.cs", _RECEIVER_SHAPES_SRC)
+    # No explicit constructor: `new Solo()` calls the type only.
+    assert _calls_by_line(analysis, "N.C:Solo.Make") == {33: {"N.C:Solo"}}
+    # A framework static (Math.Clamp) and a method on a builtin-typed local are
+    # not project calls; a call on a type-parameter-typed local stays an
+    # unresolved receiver.
+    assert _calls_by_line(analysis, "N.C:Solo.G") == {34: {"?item.Foo"}}
+
+
+class _ListProvider:
+    def __init__(self, paths: list[str]):
+        self.paths = paths
+
+    def list_files(self) -> list[str]:
+        return list(self.paths)
+
+    def file_exists(self, rel_path: str) -> bool:
+        return rel_path in self.paths
+
+
+def test_csharp_lazy_heads_and_call_targets_find_files_off_the_namespace_path():
+    # A C# namespace need not mirror folders. A dotted head or call target finds
+    # its file under a source root, else by path suffix, else as the one file
+    # named after the class; two such files are ambiguous.
+    provider = _ListProvider(
+        ["src/Acme/Root.cs", "lib/Acme/Svc.cs", "Project/Services/Billing.cs", "a/Dup.cs", "b/Dup.cs"]
+    )
+    assert _resolve_head_to_path(provider, "Acme.Root") == "src/Acme/Root.cs"
+    assert _resolve_head_to_path(provider, "Acme.Svc") == "lib/Acme/Svc.cs"
+    assert _resolve_head_to_path(provider, "Acme.Core.Billing") == "Project/Services/Billing.cs"
+    assert _resolve_head_to_path(provider, "Acme.Dup") is None
+    assert _resolve_head_to_path(provider, "Dup") is None
+    by_name = {"Billing.cs": ["Project/Services/Billing.cs"], "Svc.cs": ["lib/Acme/Svc.cs"]}
+    src = "src/Acme/Root.cs"
+    assert _resolve_target_to_paths(provider, "Acme.Core|Billing.Charge", src, [], by_name) == [
+        "Project/Services/Billing.cs"
+    ]
+    assert _resolve_target_to_paths(provider, "Acme|Svc.Run", src, [], by_name) == ["lib/Acme/Svc.cs"]
+    assert _resolve_target_to_paths(provider, "Acme.Root|Root.Go", src, [], by_name) == ["src/Acme/Root.cs"]
+    assert _resolve_target_to_paths(provider, "?x.Go", src, [], by_name) == []
+
+
 def test_csharp_contract_raises_from_standalone_method_body():
     # A bare C# method parses without error as a top-level local function, so the
     # class-wrapper retry must also fire when no method node is found.
@@ -621,3 +811,301 @@ def test_csharp_contract_raises_from_standalone_method_body():
     body = "public void Check() { throw new FooException(); }"
     contract = extract_direct_contract(body, "X.cs")
     assert contract.raises == (("FooException", "FooException"),)
+
+
+def test_csharp_return_hint_ignores_local_functions_and_lambdas(tmp_path):
+    root = tmp_path / "src"
+    _write(
+        root,
+        {
+            "Svc.cs": (
+                "public class Svc\n{\n"
+                "    public int Foo(int x)\n    {\n"
+                + "        // filler\n" * 22
+                + "        return x + 1;\n"
+                "        int Local() { return 99; }\n"
+                "    }\n"
+                "    public int Bar(int x)\n    {\n"
+                + "        // filler\n" * 22
+                + "        return x + 2;\n"
+                "        Func<int, int> f = a => { return 77; };\n"
+                "    }\n}\n"
+            ),
+            "Use.cs": (
+                "public class Use\n{\n"
+                "    public int Run(Svc s) { return s.Foo(1) + s.Bar(1); }\n}\n"
+            ),
+        },
+    )
+    with GraphStore(tmp_path / "g.sqlite") as g:
+        g.sync_workspace(root)
+        res = slice_context(g, ["Use.cs:Use.Run"], max_tokens=4000)
+    txt = "\n".join(d["text"] for d in res["sections"]["downstream_dependencies"])
+    assert "returns: x + 1;" in txt
+    assert "returns: x + 2;" in txt
+    assert "returns: 99;" not in txt
+    assert "returns: 77;" not in txt
+
+
+def _sync_rows(tmp_path, files: dict[str, str]):
+    root = tmp_path / "repo"
+    _write(root, files)
+    with GraphStore(tmp_path / "g.sqlite") as store:
+        stats = store.sync_workspace(root)
+        edges = {
+            (r["source_id"], r["target_id"], r["kind"])
+            for r in store.rows("SELECT source_id,target_id,kind FROM edges")
+        }
+        diags = [
+            (r["source_id"], r["target"], r["kind"])
+            for r in store.rows("SELECT source_id,target,kind FROM diagnostics")
+        ]
+    return stats, edges, diags
+
+
+def test_csharp_unresolved_attribute_reports_one_diagnostic(tmp_path):
+    # R4: `[HttpGet]` names HttpGetAttribute or HttpGet; one reference, one row.
+    stats, _, diags = _sync_rows(
+        tmp_path, {"C.cs": "namespace N;\npublic class C {\n [HttpGet]\n public void Get() {}\n}\n"}
+    )
+    uses = [d for d in diags if d[2] == "USES_TYPE"]
+    assert len(uses) == 1, uses
+    assert uses[0][1].endswith("HttpGetAttribute")
+    assert stats["unresolved_references"] == 1
+
+
+def test_csharp_attribute_bound_in_another_file_leaves_no_diagnostic(tmp_path):
+    # R4: once `[Audit]` binds to AuditAttribute, the `Audit` spelling is not a miss.
+    _, edges, diags = _sync_rows(
+        tmp_path,
+        {
+            "Audit.cs": "namespace N.Svc;\npublic class AuditAttribute {}\n",
+            "S.cs": "namespace N.Svc;\n[Audit]\npublic class Service {}\n",
+        },
+    )
+    assert ("N.Svc.S:Service", "N.Svc.Audit:AuditAttribute", "USES_TYPE") in edges
+    assert diags == []
+
+
+def test_csharp_attribute_without_suffix_binds_across_files(tmp_path):
+    # R4: an attribute class named without the suffix still binds by its own name.
+    _, edges, diags = _sync_rows(
+        tmp_path,
+        {
+            "Audit.cs": "namespace N;\npublic class Audit {}\n",
+            "S.cs": "namespace N;\n[Audit]\npublic class Service {}\n",
+        },
+    )
+    assert ("N.S:Service", "N.Audit:Audit", "USES_TYPE") in edges
+    assert diags == []
+
+
+def test_csharp_extension_method_call_links_static_method(tmp_path):
+    # F14: `g.Twice()` on a Foo receiver calls the extension Ext.Twice(this Foo).
+    stats, edges, diags = _sync_rows(
+        tmp_path,
+        {
+            "A.cs": (
+                "namespace N;\nclass Foo {}\n"
+                "static class Ext { public static int Twice(this Foo f) { return 2; } }\n"
+                "class U { int Go(Foo g) { return g.Twice(); } }\n"
+            ),
+        },
+    )
+    assert ("N.A:U.Go", "N.A:Ext.Twice", "CALLS") in edges
+    assert diags == []
+
+
+def test_csharp_extension_method_in_another_file_reaches_subtype_receiver(tmp_path):
+    # F14: the extension lives in another file and extends the receiver's base.
+    _, edges, diags = _sync_rows(
+        tmp_path,
+        {
+            "Foo.cs": "namespace N;\npublic class Foo {}\npublic class Bar : Foo {}\n",
+            "Ext.cs": "namespace N.X;\npublic static class Ext { public static int Twice(this N.Foo f) => 2; }\n",
+            "U.cs": "namespace N;\nusing N.X;\nclass U { int Go(Bar b) { return b.Twice(); } }\n",
+        },
+    )
+    assert ("N.U:U.Go", "N.X.Ext:Ext.Twice", "CALLS") in edges
+    assert [d for d in diags if d[2] == "CALLS"] == []
+
+
+def test_csharp_instance_method_wins_over_extension(tmp_path):
+    # F14: an inherited instance member of the same name hides the extension method.
+    _, edges, _ = _sync_rows(
+        tmp_path,
+        {
+            "Foo.cs": "namespace N;\npublic class Foo { public int Twice() => 1; }\npublic class Bar : Foo {}\n",
+            "Ext.cs": "namespace N;\npublic static class Ext { public static int Twice(this Foo f) => 2; }\n",
+            "U.cs": "namespace N;\nclass U { int Go(Bar b) { return b.Twice(); } }\n",
+        },
+    )
+    assert ("N.U:U.Go", "N.Foo:Foo.Twice", "CALLS") in edges
+    assert ("N.U:U.Go", "N.Ext:Ext.Twice", "CALLS") not in edges
+
+
+def test_csharp_tuple_names_and_type_params_are_not_type_uses():
+    # F17: tuple element names and multi-letter type parameters name no type.
+    src = b"""namespace N {
+class Foo {}
+class C {
+  (Foo a, Foo b) Pair() { return default; }
+  Foo M<TKey>(TKey k) { TKey local = k; return null; }
+}
+class G<TValue> { TValue v; Foo Get(TValue x) => null; }
+}"""
+    uses = _edges(extract_file("N/C.cs", src), "USES_TYPE")
+    targets = {t for _, t in uses}
+    assert ("N.C:C.Pair", "N.C:Foo") in uses
+    assert ("N.C:G.Get", "N.C:Foo") in uses
+    assert not {t for t in targets if t.endswith(("|a", "|b", "|TKey", "|TValue"))}, targets
+
+
+def test_csharp_attribute_alternatives_survive_module_disambiguation(tmp_path):
+    # R4: a renamed module rewrites the alternatives together with their edges.
+    _, _, diags = _sync_rows(
+        tmp_path,
+        {
+            "A/Z.py": "def f():\n    return 1\n",
+            "Z.cs": "namespace A;\npublic class C {\n [HttpGet]\n public void Get() {}\n}\n",
+        },
+    )
+    assert diags == [("A.Z_cs:C.Get", "A.Z_cs.HttpGetAttribute", "USES_TYPE")]
+
+
+def test_csharp_operator_indexer_event_destructor_and_accessor_bodies_get_symbols():
+    # F11: every executable member is a symbol that owns the calls in its body,
+    # named as the CLR names it (op_Addition, Item, Finalize, op_Explicit).
+    src = b"""namespace N;
+public class A { public void Go() {} }
+public class B {
+    A a = new A();
+    public static B operator +(B x, B y) { var q = new A(); q.Go(); return x; }
+    public int this[int i] { get { var q = new A(); q.Go(); return i; } }
+    public event System.Action E { add { var q = new A(); q.Go(); } remove { } }
+    ~B() { var q = new A(); q.Go(); }
+    public int P { get { var q = new A(); q.Go(); return 1; } }
+    public static explicit operator int(B b) { var q = new A(); q.Go(); return 1; }
+    public static B operator -(B x) => x.Neg();
+    public int Q => new A().Go2();
+    public int Auto { get; set; } = 3;
+    B Neg() => this;
+}
+"""
+    fa = extract_file("X.cs", src)
+    sids = {s.symbol_id for s in fa.symbols}
+    calls = {(e.source, e.target, e.line) for e in fa.edges if e.kind == "CALLS"}
+    for line, member in [
+        (5, "op_Addition"),
+        (6, "Item"),
+        (7, "E"),
+        (8, "Finalize"),
+        (9, "P"),
+        (10, "op_Explicit"),
+    ]:
+        sid = f"N.X:B.{member}"
+        assert sid in sids, (sid, sorted(sids))
+        assert (sid, "N.X:A.Go", line) in calls, (sid, sorted(calls))
+        assert ("N.X:B", "N.X:A.Go", line) not in calls
+    assert ("N.X:B.op_UnaryNegation", "N.X:B.Neg", 11) in calls
+    assert "N.X:B.Q" in sids and ("N.X:B.Q", "N.X:A", 12) in calls
+    assert "N.X:B.Auto" not in sids
+    assert ("N.X:B", "N.X:A", 4) in calls
+
+
+def test_csharp_constructor_field_init_is_not_a_mutation_like_java():
+    from codegraph_slicer.contracts import extract_direct_contract
+
+    java = extract_direct_contract(
+        'public Foo(Repo r){ this.repo = r; if(r==null) throw new IllegalArgumentException("r"); }', "A.java"
+    )
+    cs = extract_direct_contract(
+        'public Foo(Repo r){ this._repo = r; if(r==null) throw new ArgumentNullException("r"); }', "A.cs"
+    )
+    assert java.mutates == ()
+    assert cs.mutates == ()
+
+
+def test_csharp_method_contract_matches_java_shape():
+    from codegraph_slicer.contracts import extract_direct_contract
+
+    body = """public void Save(Item x) {
+  if (x == null) throw new ArgumentNullException("x");
+  int neg = -this.offset;
+  this.items.Add(x);
+  this.count++;
+  this.flag = !this.flag;
+  try { Helper(); } catch (IOException ex) { Log(ex); }
+  Action r = () => { this.other = 1; throw new InvalidOperationException("lam"); };
+  Func<int> d = delegate { this.dele = 3; return 1; };
+  void Local() { this.local = 2; throw new NotSupportedException("loc"); }
+}"""
+    c = extract_direct_contract(body, "Store.cs")
+    assert c.requires == (("not (x == null)", "ArgumentNullException"),)
+    assert c.raises == (('ArgumentNullException("x")', "ArgumentNullException"),)
+    assert c.mutates == ("this.items", "this.count", "this.flag")
+    caught = dict(c.caught_by_callee)
+    assert caught["Helper"] == frozenset({"IOException"})
+    assert caught["Log"] == frozenset()
+    assert caught["Add"] == frozenset()
+
+
+def test_csharp_contract_catch_declaration_and_qualified_throw():
+    from codegraph_slicer.contracts import extract_direct_contract
+
+    covered = extract_direct_contract(
+        "public void A() { try { throw new System.ArgumentException(\"a\"); } catch (ArgumentException) { } }",
+        "A.cs",
+    )
+    assert covered.raises == ()
+    filtered = extract_direct_contract(
+        "public void B() { try { throw new System.ArgumentException(\"b\"); }"
+        " catch (ArgumentException ex) when (ex.ParamName == null) { } }",
+        "B.cs",
+    )
+    assert filtered.raises == (('System.ArgumentException("b")', "ArgumentException"),)
+    guarded = extract_direct_contract(
+        "public void C(int n) { if ((n < 0) || (n > 9)) { throw new ArgumentOutOfRangeException(\"n\", 7); } }",
+        "C.cs",
+    )
+    assert guarded.requires == (("not ((n < 0) || (n > 9))", "ArgumentOutOfRangeException"),)
+    assert guarded.raises == (('ArgumentOutOfRangeException("n")', "ArgumentOutOfRangeException"),)
+    narrow = extract_direct_contract(
+        "public void D() { try { throw new CodeException(42); } catch (IOException) { } }",
+        "D.cs",
+    )
+    assert narrow.raises == (("CodeException(42)", "CodeException"),)
+
+
+def test_csharp_contracts_on_callee_stub_match_java(tmp_path):
+    pad = "".join(f"        int v{i} = amount + {i};\n" for i in range(12))
+    root = tmp_path / "src"
+    _write(
+        root,
+        {
+            "OrderValidator.cs": "namespace Acme;\n\npublic class OrderValidator {\n"
+            "    private int validationCount = 0;\n\n"
+            "    public void ValidateAmount(int amount, string currency) {\n"
+            "        if (amount <= 0) {\n"
+            '            throw new ArgumentException("E_SCHEMA: amount must be > 0");\n'
+            "        }\n"
+            "        this.validationCount = this.validationCount + 1;\n"
+            f"{pad}    }}\n}}\n",
+            "CheckoutHandler.cs": "namespace Acme;\n\npublic class CheckoutHandler {\n"
+            "    private readonly OrderValidator _validator;\n\n"
+            "    public CheckoutHandler(OrderValidator validator) {\n"
+            "        this._validator = validator;\n    }\n\n"
+            "    public string Checkout(int amount, string currency) {\n"
+            "        this._validator.ValidateAmount(amount, currency);\n"
+            '        return "OK";\n    }\n}\n',
+        },
+    )
+    with GraphStore(tmp_path / "graph.sqlite") as store:
+        store.sync_workspace(root)
+        res = slice_context(
+            store, ["Acme.CheckoutHandler:CheckoutHandler.Checkout"], max_tokens=8000, contracts=True
+        )
+    text = "\n".join(e["text"] for group in res["sections"].values() for e in group)
+    assert "// @requires: not (amount <= 0)" in text
+    assert '// @raises: ArgumentException("E_SCHEMA: amount must be > 0")' in text
+    assert "// @mutates: this.validationCount" in text

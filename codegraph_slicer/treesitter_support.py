@@ -102,17 +102,21 @@ def _is_ts_import_type_error(node, data: bytes) -> bool:
     return b"import(" in data[node.start_byte : node.end_byte]
 
 
+def _is_tolerated_error(node, data: bytes, grammar: str) -> bool:
+    """An ERROR node the TS grammar raises on valid code: `import(...)` type
+    syntax, or a bare `&` in TSX text."""
+    if grammar in {"ts", "typescript", "tsx"} and _is_ts_import_type_error(node, data):
+        return True
+    return grammar == "tsx" and _is_jsx_ampersand_error(node, data)
+
+
 def _has_non_jsx_syntax_error(root, data: bytes, grammar: str = "tsx") -> bool:
     for node in descendants(root):
-        if node.type == "ERROR" or node.is_missing:
-            if node.is_missing:
-                if _is_ts_tagged_template_false_positive(node, data):
-                    continue
+        if node.is_missing:
+            if not _is_ts_tagged_template_false_positive(node, data):
                 return True
-            if grammar in {"ts", "typescript", "tsx"} and _is_ts_import_type_error(node, data):
-                continue
-            if grammar != "tsx" or not _is_jsx_ampersand_error(node, data):
-                return True
+        elif node.type == "ERROR" and not _is_tolerated_error(node, data, grammar):
+            return True
     return False
 
 

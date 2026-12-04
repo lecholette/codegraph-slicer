@@ -174,3 +174,34 @@ def test_include_imports_accepted_with_outline_on_overflow(tmp_path, capsys):
         "slice", "--root", str(proj), "big.py:huge", "--max-tokens", "300",
         "--outline-on-overflow", "--include-imports",
     ]) == 0
+
+
+def _db_for(tmp_path, source):
+    return _snapshot(tmp_path / "src", {"big.py": source})
+
+
+def test_outline_on_overflow_db_path_emits_outline(tmp_path, capsys):
+    proj = _big_project(tmp_path)
+    db = _snapshot(tmp_path / "src", {"big.py": (proj / "big.py").read_text()})
+    assert main(["slice", "--db", str(db), "big:huge", "--max-tokens", "300", "--outline-on-overflow"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["schema_version"] == 1
+    assert {"entities", "edges"} <= set(payload)
+    assert "sections" not in payload
+
+
+def test_outline_on_overflow_error_reports_full_slice_need_when_outline_also_overflows(tmp_path, capsys):
+    imports = "".join(f"import mod{i}\n" for i in range(40))
+    methods = "".join(f"    def method_number_{i}(self):\n        return {i}\n" for i in range(40))
+    source = f"{imports}class Big:\n{methods}\ndef f(b):\n    return b.method_number_1()\n"
+    db = _db_for(tmp_path, source)
+    with pytest.raises(SystemExit):
+        main(["slice", "--db", str(db), "big:f", "--max-tokens", "40"])
+    plain = capsys.readouterr().err.splitlines()
+    with pytest.raises(SystemExit):
+        main(["slice", "--db", str(db), "big:f", "--max-tokens", "40", "--outline-on-overflow"])
+    flagged = capsys.readouterr().err.splitlines()
+    assert "required definitions need" in plain[0]
+    assert flagged[0] == plain[0]
+    need = plain[0].split(" need ")[1].split(" tokens")[0]
+    assert flagged[1].endswith(f"--outline-on-overflow --max-tokens {need}")

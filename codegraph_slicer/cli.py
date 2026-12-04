@@ -1297,20 +1297,23 @@ def main(argv=None):
                             contracts=True if args.contracts else None,
                             provider=provider,
                         )
-                    except RequiredAnchorOverflow:
+                    except RequiredAnchorOverflow as full_overflow:
                         if not args.outline_on_overflow:
                             raise
-                        result = lazy_slice_outline(
-                            args.root,
-                            args.anchors,
-                            args.max_tokens,
-                            include_imports=args.include_imports,
-                            max_files=args.max_files,
-                            max_hops=args.max_hops,
-                            include_callers=not args.no_callers,
-                            render_estimator=_render_budget_estimator(args.format),
-                            provider=provider,
-                        )
+                        try:
+                            result = lazy_slice_outline(
+                                args.root,
+                                args.anchors,
+                                args.max_tokens,
+                                include_imports=args.include_imports,
+                                max_files=args.max_files,
+                                max_hops=args.max_hops,
+                                include_callers=not args.no_callers,
+                                render_estimator=_render_budget_estimator(args.format),
+                                provider=provider,
+                            )
+                        except RequiredAnchorOverflow:
+                            raise full_overflow
             else:
                 if args.cmd == "slice" and not args.db:
                     raise CodeGraphError("slice requires --db, --root, or --repo")
@@ -1405,14 +1408,17 @@ def main(argv=None):
                                 dedup_session=args.dedup_session_id or args.dedup_session,
                                 contracts=True if args.contracts else None,
                             )
-                        except RequiredAnchorOverflow:
+                        except RequiredAnchorOverflow as full_overflow:
                             if not getattr(args, "outline_on_overflow", False):
                                 raise
-                            result = build_slice_outline(
-                                store, args.anchors, args.max_tokens,
-                                include_imports=args.include_imports,
-                                render_estimator=_render_budget_estimator(args.format),
-                            )
+                            try:
+                                result = build_slice_outline(
+                                    store, args.anchors, args.max_tokens,
+                                    include_imports=args.include_imports,
+                                    render_estimator=_render_budget_estimator(args.format),
+                                )
+                            except RequiredAnchorOverflow:
+                                raise full_overflow
         if args.format == "markdown":
             rendered = _markdown(result)
         elif args.format in ("xml", "hybrid"):

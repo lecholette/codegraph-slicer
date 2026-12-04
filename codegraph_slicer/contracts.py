@@ -34,6 +34,23 @@ _TS_SKIP_SCOPES = frozenset(
 _JAVA_SKIP_SCOPES = frozenset(
     {"class_declaration", "interface_declaration", "enum_declaration", "record_declaration", "lambda_expression"}
 )
+# C# collection mutators are PascalCase (List.Add, Queue.Enqueue, Dictionary.TryAdd).
+_CS_MUTATING_METHODS = frozenset(
+    {"Add", "AddRange", "Clear", "Insert", "Remove", "RemoveAt", "RemoveAll", "Push", "Pop", "Enqueue", "Dequeue", "TryAdd"}
+)
+_CS_SKIP_SCOPES = frozenset(
+    {
+        "class_declaration",
+        "struct_declaration",
+        "interface_declaration",
+        "enum_declaration",
+        "record_declaration",
+        "lambda_expression",
+        "anonymous_method_expression",
+        "local_function_statement",
+    }
+)
+_BRACE_CALL_NODES = frozenset({"call_expression", "method_invocation", "invocation_expression"})
 _BRACE_FN_NODES = frozenset(
     {
         "method_declaration",
@@ -363,12 +380,45 @@ class _PyContractScanner:
         )
 
 
+def _java_catch_types(data: bytes, catch_node) -> set[str]:
+    """Exceptions a Java catch handles (``A | B`` multi-catch); ``*`` when untyped."""
+    param = child_of_type(catch_node, "catch_formal_parameter")
+    catch_type = child_of_type(param, "catch_type", "type_identifier") if param is not None else None
+    if catch_type is None:
+        return {"*"}
+    return {_short_exc_name(p.strip()) for p in node_text(data, catch_type).split("|") if p.strip()}
+
+
+def _csharp_catch_types(data: bytes, catch_node) -> set[str]:
+    """Exception a C# catch handles; ``*`` for a bare ``catch``; none for a
+    ``when`` filter, since the handler may not run."""
+    if child_of_type(catch_node, "catch_filter_clause") is not None:
+        return set()
+    decl = child_of_type(catch_node, "catch_declaration")
+    decl_type = decl.child_by_field_name("type") if decl is not None else None
+    return {_short_exc_name(node_text(data, decl_type).strip())} if decl_type is not None else {"*"}
+
+
+_CATCH_TYPE_READERS = {"java": _java_catch_types, "c_sharp": _csharp_catch_types}
+
+
+def _first_argument_expr(args_node):
+    """The first argument expression of a call; C# wraps each in an ``argument`` node."""
+    for child in args_node.children:
+        if child.type in {"(", ")", ","}:
+            continue
+        if child.type == "argument" and child.named_children:
+            return child.named_children[-1]
+        return child
+    return None
+
+
 class _BraceContractScanner:
     """Extracts @requires, @raises, per-call caught types, and this.<field> @mutates for Java/TS/JS."""
 
     @staticmethod
     def _is_ctor_node(data: bytes, node, grammar: str) -> bool:
-        if grammar == "java":
+        if grammar in {"java", "c_sharp"}:
             return node.type == "constructor_declaration"
         if node.type != "method_definition":
             return False
@@ -402,25 +452,29 @@ class _BraceContractScanner:
     def _first_literal_arg(data: bytes, args_node) -> str | None:
         if args_node is None:
             return None
-        lit_types = {"string_literal", "string", "decimal_integer_literal", "number"}
-        for child in args_node.children:
-            if child.type in {"(", ")", ","}:
-                continue
-            has_subst = any(c.type == "template_substitution" for c in child.children)
-            if child.type not in lit_types or has_subst:
-                return None
-            raw = node_text(data, child).strip()
-            if len(raw) >= 2 and raw[0] in {"'", '"'} and raw[-1] == raw[0]:
-                return _escape_str_literal(raw[1:-1])
-            return _sanitize_text(raw, _MAX_LITERAL_LEN)
-        return None
+        lit_types = {"string_literal", "string", "decimal_integer_literal", "integer_literal", "number"}
+        child = _first_argument_expr(args_node)
+        if child is None or child.type not in lit_types:
+            return None
+        if any(c.type == "template_substitution" for c in child.children):
+            return None
+        raw = node_text(data, child).strip()
+        if len(raw) >= 2 and raw[0] in {"'", '"'} and raw[-1] == raw[0]:
+            return _escape_str_literal(raw[1:-1])
+        return _sanitize_text(raw, _MAX_LITERAL_LEN)
 
     @classmethod
     def _format_throw(cls, data: bytes, throw_node) -> tuple[str, str] | None:
         new_expr = child_of_type(throw_node, "object_creation_expression", "new_expression")
         type_node = (
             child_of_type(
-                new_expr, "type_identifier", "scoped_type_identifier", "generic_type", "identifier", "member_expression"
+                new_expr,
+                "type_identifier",
+                "scoped_type_identifier",
+                "generic_type",
+                "identifier",
+                "member_expression",
+                "qualified_name",
             )
             if new_expr is not None
             else None
@@ -437,7 +491,7 @@ class _BraceContractScanner:
         for child in if_node.children:
             if child.id == cond_node.id:
                 seen_cond = True
-            elif seen_cond and child.type not in _COMMENT_NODES:
+            elif seen_cond and child.type not in {")", *_COMMENT_NODES}:
                 return child
         return None
 
@@ -457,12 +511,12 @@ class _BraceContractScanner:
     def _if_guard_pair(cls, data: bytes, if_node) -> tuple[str, str] | None:
         if any(c.type in {"else", "else_clause"} for c in if_node.children):
             return None
-        cond_node = child_of_type(if_node, "parenthesized_expression")
+        cond_node = if_node.child_by_field_name("condition")
         throw_stmt = cls._single_throw_consequence(if_node, cond_node) if cond_node is not None else None
         if cond_node is None or throw_stmt is None:
             return None
         inner = node_text(data, cond_node).strip()
-        if inner.startswith("(") and inner.endswith(")"):
+        if cond_node.type == "parenthesized_expression" and inner.startswith("(") and inner.endswith(")"):
             inner = inner[1:-1].strip()
         throw_pair = cls._format_throw(data, throw_stmt)
         return (f"not ({inner})", throw_pair[1] if throw_pair else "")
@@ -477,7 +531,12 @@ class _BraceContractScanner:
     @staticmethod
     def _this_call_field(head: str) -> str | None:
         parts = head.split(".")
-        if len(parts) >= 3 and parts[0] == "this" and parts[1].isidentifier() and parts[2] in _BRACE_MUTATING_METHODS:
+        if (
+            len(parts) >= 3
+            and parts[0] == "this"
+            and parts[1].isidentifier()
+            and (parts[2] in _BRACE_MUTATING_METHODS or parts[2] in _CS_MUTATING_METHODS)
+        ):
             return f"this.{parts[1]}"
         return None
 
@@ -485,9 +544,12 @@ class _BraceContractScanner:
     def _this_mutation(cls, data: bytes, node) -> str | None:
         if node.type in {"assignment_expression", "augmented_assignment_expression"} and node.children:
             return cls._this_lhs(node_text(data, node.children[0]).strip())
-        if node.type == "update_expression":
-            return cls._this_lhs(node_text(data, node).strip().lstrip("+-").rstrip("+-").strip())
-        if node.type in {"call_expression", "method_invocation"}:
+        if node.type in {"update_expression", "postfix_unary_expression", "prefix_unary_expression"}:
+            text = node_text(data, node).strip()
+            if not (text[:2] in {"++", "--"} or text[-2:] in {"++", "--"}):
+                return None
+            return cls._this_lhs(text.lstrip("+-").rstrip("+-").strip())
+        if node.type in _BRACE_CALL_NODES:
             head = node_text(data, node).split("(", 1)[0].split("<", 1)[0].strip()
             return cls._this_call_field(head)
         return None
@@ -495,16 +557,11 @@ class _BraceContractScanner:
     @staticmethod
     def _catch_types(data: bytes, catch_node, grammar: str) -> set[str]:
         body_node = child_of_type(catch_node, "block", "statement_block")
-        skip = _TS_SKIP_SCOPES | _JAVA_SKIP_SCOPES
+        skip = _TS_SKIP_SCOPES | _JAVA_SKIP_SCOPES | _CS_SKIP_SCOPES
         if body_node is not None and any(d.type == "throw_statement" for d in scoped_descendants(body_node, skip)):
             return set()
-        if grammar != "java":
-            return {"*"}
-        param = child_of_type(catch_node, "catch_formal_parameter")
-        catch_type = child_of_type(param, "catch_type", "type_identifier") if param is not None else None
-        if catch_type is None:
-            return {"*"}
-        return {_short_exc_name(p.strip()) for p in node_text(data, catch_type).split("|") if p.strip()}
+        reader = _CATCH_TYPE_READERS.get(grammar)
+        return reader(data, catch_node) if reader is not None else {"*"}
 
     @classmethod
     def _leading_requires(cls, data: bytes, fbody) -> list[tuple[str, str]]:
@@ -557,7 +614,7 @@ class _BraceContractScanner:
         if node.type == "throw_statement":
             _append_uncaught_raise(raises, cls._format_throw(data, node), active_caught)
             return
-        if node.type in {"call_expression", "method_invocation"}:
+        if node.type in _BRACE_CALL_NODES:
             _record_call_site_caught(call_sites, cls._brace_call_short_name(data, node), active_caught)
         if not is_ctor:
             if mut := cls._this_mutation(data, node):
@@ -589,7 +646,7 @@ class _BraceContractScanner:
         data, fbody, is_ctor = cls._parse_method_body(body, grammar)
         if fbody is None:
             return StubContract()
-        skip = _JAVA_SKIP_SCOPES if grammar == "java" else _TS_SKIP_SCOPES
+        skip = {"java": _JAVA_SKIP_SCOPES, "c_sharp": _CS_SKIP_SCOPES}.get(grammar, _TS_SKIP_SCOPES)
         reqs = cls._leading_requires(data, fbody)
         raises, call_sites, muts = cls._scan_brace_body(data, fbody, grammar, skip, is_ctor)
 

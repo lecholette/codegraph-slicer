@@ -74,30 +74,39 @@ def is_supported_source_path(path: str) -> bool:
     return path.endswith(SUPPORTED_EXTENSIONS) and not path.endswith(_EXCLUDED_SUFFIXES)
 
 
+def _is_java_test_path(dirs: list[str], name: str) -> bool:
+    """Maven/Gradle convention: a test folder or ``*-test`` module, or a
+    ``*Test``/``*Tests``/``*IT``/``Test*`` class file."""
+    return (
+        any(part in {"test", "tests"} or part.endswith(("-test", "-tests")) for part in dirs)
+        or name.endswith(("Test.java", "Tests.java", "IT.java"))
+        or name.startswith("Test")
+    )
+
+
+def _is_csharp_test_path(dirs: list[str], name: str) -> bool:
+    """.NET convention: a test folder or test project (``Foo.Tests``), or a
+    ``*Test.cs``/``*Tests.cs``/``*Spec.cs``/``Test*`` file."""
+    return (
+        any(
+            part in {"test", "tests", "Test", "Tests"}
+            or part.endswith((".Tests", ".Test", ".UnitTests", ".IntegrationTests", "-test", "-tests"))
+            for part in dirs
+        )
+        or name.endswith(("Test.cs", "Tests.cs", "Spec.cs"))
+        or name.startswith("Test")
+    )
+
+
 def is_test_path(path: str) -> bool:
     parts = path.replace("\\", "/").split("/")
     name = parts[-1]
     if path.endswith(".py"):
         return any(part == "tests" for part in parts) or name.startswith("test_")
     if path.endswith(".java"):
-        return (
-            any(
-                part in {"test", "tests"} or part.endswith(("-test", "-tests"))
-                for part in parts[:-1]
-            )
-            or name.endswith(("Test.java", "Tests.java", "IT.java"))
-            or name.startswith("Test")
-        )
+        return _is_java_test_path(parts[:-1], name)
     if path.endswith(".cs"):
-        return (
-            any(
-                part in {"test", "tests", "Test", "Tests"}
-                or part.endswith((".Tests", ".Test", ".UnitTests", ".IntegrationTests", "-test", "-tests"))
-                for part in parts[:-1]
-            )
-            or name.endswith(("Test.cs", "Tests.cs", "Spec.cs"))
-            or name.startswith("Test")
-        )
+        return _is_csharp_test_path(parts[:-1], name)
     if path.endswith(TS_JS_EXTENSIONS):
         return (
             any(part in {"test", "tests", "__tests__", "spec", "specs"} for part in parts[:-1])
