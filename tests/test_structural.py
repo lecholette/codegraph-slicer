@@ -477,3 +477,98 @@ def test_rsi_mutations_m1_m2_m3_m4(tmp_path, capsys):
     assert batch_out["tokens"] <= 1000
     assert "lines condensed" in batch_out["sections"]["target_implementations"][0]["text"]
 
+
+
+def test_skip_unparseable_records_skipped_symlink_sources(tmp_path, capsys):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "b.py").write_text("def secret():\n    return 2\n")
+    root = tmp_path / "root"
+    write(root, {"pkg/a.py": "def real():\n    return 1\n"})
+    (root / "pkg" / "linked.py").symlink_to(outside / "b.py")
+    db = tmp_path / "graph.sqlite"
+    with GraphStore(db) as store:
+        res = store.sync_workspace(root, skip_unparseable=True)
+        assert res["skipped_unparseable"] == ["pkg/linked.py"]
+        assert (res["parsed_files"], res["cached_files"]) == (1, 0)
+        assert [r["path"] for r in store.rows("SELECT path FROM files")] == ["pkg/a.py"]
+        skipped = json.loads(
+            store.db.execute("SELECT value FROM metadata WHERE key='skipped_files'").fetchone()[0]
+        )
+        assert list(skipped) == ["pkg/linked.py"]
+        store.assert_fresh()
+    assert "skipping symlink source pkg/linked.py" in capsys.readouterr().err
+    # Replacing the symlink with a regular file must make the snapshot stale.
+    (root / "pkg" / "linked.py").unlink()
+    (root / "pkg" / "linked.py").write_text("def own():\n    return 3\n")
+    with GraphStore(db, readonly=True) as store:
+        with pytest.raises(CodeGraphError, match="stale"):
+            store.assert_fresh()
+
+
+def _git_repo(root, tmp_path):
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
+
+    def git(*arguments):
+        subprocess.run(
+            ["git", "-C", str(root), *arguments],
+            env=env,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+    git("init", "-q")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "Fixture")
+    return git
+
+
+def test_git_snapshot_skip_unparseable_skips_tracked_symlink_source(tmp_path, capsys):
+    root = tmp_path / "repo"
+    write(root, {"real.py": "def f():\n    return 1\n", "pkg/keep.py": "x = 1\n"})
+    (root / "pkg" / "inner.py").symlink_to("../real.py")
+    git = _git_repo(root, tmp_path)
+    git("add", "-A")
+    git("commit", "-qm", "fixture")
+    db = tmp_path / "git.sqlite"
+    with GraphStore(db) as store:
+        res = store.sync_git_tree(root, "HEAD", skip_unparseable=True)
+        assert res["skipped_unparseable"] == ["pkg/inner.py"]
+        assert sorted(r["path"] for r in store.rows("SELECT path FROM files")) == [
+            "pkg/keep.py",
+            "real.py",
+        ]
+        store.assert_fresh()
+    assert "skipping symlink source pkg/inner.py" in capsys.readouterr().err
+    # Without the flag the committed symlink is still refused.
+    with GraphStore(tmp_path / "strict.sqlite") as store:
+        with pytest.raises(CodeGraphError, match="non-regular"):
+            store.sync_git_tree(root, "HEAD")
+    # Replacing the tracked symlink with a regular file makes the snapshot stale.
+    (root / "pkg" / "inner.py").unlink()
+    (root / "pkg" / "inner.py").write_text("def own():\n    return 3\n")
+    with GraphStore(db, readonly=True) as store:
+        with pytest.raises(CodeGraphError, match="differs at pkg/inner.py"):
+            store.assert_fresh()
+
+
+def test_git_snapshot_skip_unparseable_reports_untracked_symlink_as_addition(tmp_path):
+    root = tmp_path / "repo"
+    write(root, {"a.py": "def f():\n    return 1\n"})
+    git = _git_repo(root, tmp_path)
+    git("add", "a.py")
+    git("commit", "-qm", "fixture")
+    (root / "pkg").mkdir()
+    (root / "pkg" / "inner.py").symlink_to("../a.py")
+    db = tmp_path / "git.sqlite"
+    with GraphStore(db) as store:
+        store.sync_git_tree(root, "HEAD", skip_unparseable=True)
+        # An untracked source is an addition to HEAD, like an untracked .py
+        # file: stale, with the workspace-sync remedy, not "cannot be verified".
+        with pytest.raises(CodeGraphError, match="stale: Python source differs at pkg/inner.py"):
+            store.assert_fresh()
+    # The named remedy works: a workspace sync records the skipped symlink.
+    with GraphStore(db) as store:
+        store.sync_workspace(root, skip_unparseable=True)
+        store.assert_fresh()

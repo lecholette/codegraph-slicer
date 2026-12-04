@@ -651,3 +651,37 @@ module (`pkg.Name = x`), module `__getattr__`, and `sys.modules` replacement.
 `CALLS` edges are static; runtime rebinding can falsify them. Budgets are deterministic size estimates,
 not exact model tokenizer counts. No speed or fixed compression-ratio guarantee
 is made.
+
+### C# limits
+
+Known static-analysis limits of the C# extractor:
+
+- Integer literal suffixes (`u`, `ul`, `lu`) are typed as `int` for overload
+  matching, so `M(1u)` may link to `M(int)`.
+- Array receivers are treated as their element type: `xs.Clone()` on a
+  `Widget[]` can link to `Widget.Clone`.
+- Calls inside local functions are attributed to the enclosing method. Local
+  functions get no symbol of their own, as with lambdas.
+- Expression-bodied members (`=> ...`) are not elided from repo-map file
+  skeletons, as with Java and TypeScript expression bodies.
+- Inside a type marked with a test attribute (`[TestFixture]`, `[TestClass]`),
+  member attributes are not recorded as type uses.
+- `--outline-on-overflow` in lazy `--root`/`--repo` mode re-discovers and
+  re-parses files instead of reusing the first pass.
+- Lazy `--root`/`--repo` mode does not locate a generic type's file through a
+  constructed type reference (`Box<User>`) unless the file is otherwise
+  discovered.
+- Single capital letters and framework-like type names (`Task`, `Action`) are
+  assumed external unless declared in the same file, so a cross-file project
+  type with such a name loses type and call edges.
+- A dotted call chain (`Acme.Util.Helper.Run()`) whose head is no local,
+  parameter or field of the enclosing type is read as a namespace-qualified
+  type. A head that is an inherited member is misread that way and reported
+  unresolved; a chain with a generic step (`Acme.Box<int>.Make()`) is not
+  linked.
+- A `using N;` namespace import inside one namespace block of a multi-block
+  file is visible to the whole file. Aliases and `using static` stay inside
+  their block.
+- `global using` applies within the nearest enclosing `.csproj` directory, or
+  repo-wide when no `.csproj` is indexed. Lazy `--root`/`--repo` mode does not
+  look for `.csproj` files, so its global usings are always repo-wide.

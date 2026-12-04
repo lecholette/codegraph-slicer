@@ -319,3 +319,61 @@ export function startCli() {
         }
         assert ("modern_service:ModernService.run", "legacy_helper:LegacyFormatter.formatName", "CALLS") in edges
         assert ("cli_entry:startCli", "modern_service:ModernService.run", "CALLS") in edges
+
+
+def _sync_ts(tmp_path: Path, name: str, src: str, skip: bool = True):
+    ws = tmp_path / "ws"
+    ws.mkdir(exist_ok=True)
+    (ws / name).write_text(src, encoding="utf-8")
+    with GraphStore(tmp_path / "g.sqlite") as store:
+        res = store.sync_workspace(ws, skip_unparseable=skip)
+        syms = {r["symbol_id"] for r in store.rows("SELECT symbol_id FROM symbols")}
+        edges = {
+            (r["source_id"], r["target_id"], r["kind"])
+            for r in store.rows("SELECT source_id, target_id, kind FROM edges")
+        }
+    return res, syms, edges
+
+
+def test_ts_invalid_syntax_before_import_call_is_rejected(tmp_path: Path):
+    import pytest
+    from codegraph_slicer.ast_extractor import CodeGraphParseError
+    from codegraph_slicer.ts_extractor import extract_typescript_file
+
+    src = 'const x = @ import("m");\nexport function z() {}\n'
+    with pytest.raises(CodeGraphParseError):
+        extract_typescript_file("a.ts", src.encode())
+    res, syms, _ = _sync_ts(tmp_path, "a.ts", src)
+    assert res["skipped_unparseable"] == ["a.ts"]
+    assert not syms
+
+
+def test_ts_import_type_file_indexes_symbols_and_calls(tmp_path: Path):
+    src = 'export function f(x: import("m").Foo<string>): void { g(); }\nexport function g() {}\n'
+    res, syms, edges = _sync_ts(tmp_path, "a.ts", src, skip=False)
+    assert {"a:f", "a:g"} <= syms
+    assert ("a:f", "a:g", "CALLS") in edges
+
+
+def test_ts_real_error_near_dynamic_import_is_rejected(tmp_path: Path):
+    src = 'export function bad() { const = 1; }\nexport function ok() { return import("./x"); }\n'
+    res, syms, _ = _sync_ts(tmp_path, "a.ts", src)
+    assert res["skipped_unparseable"] == ["a.ts"]
+
+
+def test_ts_import_type_rewrite_keeps_original_text_offsets(tmp_path: Path):
+    from codegraph_slicer.treesitter_support import parse_tree
+
+    src = b'export function f(x: import("m").Foo<string>): void {}\n'
+    text, data, root = parse_tree(src, "a.ts", "typescript")
+    assert data == src and not root.has_error
+    fn = root.children[0]
+    assert data[fn.start_byte : fn.end_byte] == src.rstrip()
+
+
+def test_ts_plain_dynamic_import_file_unchanged(tmp_path: Path):
+    src = 'export async function f() { const m = await import("./x"); g(); return m; }\nexport function g() {}\n'
+    res, syms, edges = _sync_ts(tmp_path, "a.ts", src, skip=False)
+    assert {"a:f", "a:g"} <= syms
+    assert ("a:f", "a:g", "CALLS") in edges
+    assert not any(e[2] == "IMPORTS" and "x" in e[1] for e in edges)
