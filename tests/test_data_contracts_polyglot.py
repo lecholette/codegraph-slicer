@@ -1,5 +1,7 @@
 """Data-contract extraction for C# (EF Core), Go (gorm), and Rust (diesel/sqlx)."""
 
+import time
+
 from codegraph_slicer import GraphStore
 from codegraph_slicer.slicer import slice_context
 
@@ -195,3 +197,175 @@ def test_rust_diesel_unqualified_table_name(tmp_path):
         "}\n",
     )
     assert [c["table"] for c in _contracts(root, "models.rs:Account")] == ["users"]
+
+
+def test_adversarial_long_field_lines_are_linear(tmp_path):
+    root = tmp_path / "adv"
+    rust_line = "a: x" + " " * 10000 + ","
+    _write(
+        root,
+        "a.rs",
+        "#[derive(FromRow)]\n"
+        "pub struct Foo {\n"
+        f"    {rust_line}\n"
+        "    pub ok: i32,\n"
+        "}\n",
+    )
+    go_line = "Name" + " " * 10000 + "string"
+    _write(
+        root,
+        "a.go",
+        "package m\n"
+        "type User struct {\n"
+        f"\t{go_line}\n"
+        '\tID int `gorm:"primaryKey"`\n'
+        "}\n",
+    )
+    start = time.perf_counter()
+    rust = _contracts(root, "a.rs:Foo")
+    go = _contracts(root, "a.go:User")
+    elapsed = time.perf_counter() - start
+
+    assert elapsed < 0.5
+    assert rust[0]["columns"]["ok"] == "ok"
+    assert go[0]["columns"]["ID"] == "id"
+
+
+def test_rust_comments_ignored_and_unquoted_column_name(tmp_path):
+    root = tmp_path / "rs"
+    _write(
+        root,
+        "models.rs",
+        "//! derive(FromRow) crate docs\n"
+        "// derive(FromRow) docs\n"
+        "#[derive(Debug)]\n"
+        "/* derive(FromRow) block */\n"
+        "/// FromRow helper\n"
+        "pub struct Plain {\n"
+        "    pub a: i32,\n"
+        "}\n"
+        "\n"
+        "#[derive(Queryable)]\n"
+        "/* model */\n"
+        "#[diesel(table_name = users)]\n"
+        "pub struct User {\n"
+        "    #[diesel(column_name = email_addr)]\n"
+        "    pub email: String,\n"
+        "}\n",
+    )
+    assert not any(c["symbol"].endswith(":Plain") for c in _contracts(root, "models.rs:Plain"))
+    user = next(c for c in _contracts(root, "models.rs:User") if c["table"] == "users")
+    assert user["columns"]["email"] == "email_addr"
+
+
+def test_default_table_pluralization_rules(tmp_path):
+    root = tmp_path / "pl"
+    _write(
+        root,
+        "m.go",
+        "package m\n"
+        "type Category struct {\n"
+        '\tID uint `gorm:"primaryKey"`\n'
+        "}\n",
+    )
+    _write(
+        root,
+        "box.go",
+        "package m\n"
+        "type Box struct {\n"
+        '\tID uint `gorm:"primaryKey"`\n'
+        "}\n",
+    )
+    _write(
+        root,
+        "row.rs",
+        "#[derive(FromRow)]\n"
+        "pub struct Category {\n"
+        "    pub id: i32,\n"
+        "}\n",
+    )
+    assert [c["table"] for c in _contracts(root, "m.go:Category")] == ["categories"]
+    assert [c["table"] for c in _contracts(root, "box.go:Box")] == ["boxes"]
+    assert [c["table"] for c in _contracts(root, "row.rs:Category")] == ["categories"]
+
+
+def test_go_trailing_comment_and_non_model_capitalized_type(tmp_path):
+    root = tmp_path / "go"
+    _write(
+        root,
+        "m.go",
+        "package m\n"
+        "type Status string\n"
+        "type Category struct {\n"
+        '\tID uint `gorm:"primaryKey"`\n'
+        "\tStatus Status\n"
+        '\tName string `gorm:"column:n"` // trailing comment\n'
+        "}\n",
+    )
+    contract = _contracts(root, "m.go:Category")[0]
+    assert contract["columns"]["Name"] == "n"
+    assert contract["columns"]["Status"] == "status"
+    assert contract["relations"] == []
+
+
+def test_csharp_column_key_without_orm_evidence_is_not_a_contract(tmp_path):
+    root = tmp_path / "cs"
+    _write(
+        root,
+        "unrelated.cs",
+        "using My.Unrelated;\n"
+        "namespace X {\n"
+        "    public class Foo {\n"
+        "        [Key]\n"
+        "        public int Id { get; set; }\n"
+        "        public string N { get; set; }\n"
+        "    }\n"
+        "}\n",
+    )
+    assert not any(c["symbol"].endswith(":Foo") for c in _contracts(root, "unrelated.cs:Foo"))
+
+
+def test_csharp_multiline_column_attribute(tmp_path):
+    root = tmp_path / "cs"
+    _write(
+        root,
+        "m.cs",
+        "using System.ComponentModel.DataAnnotations.Schema;\n"
+        "namespace X {\n"
+        "    public class P {\n"
+        "        [Column(\n"
+        '            "nm")]\n'
+        "        public string Name { get; set; }\n"
+        "    }\n"
+        "}\n",
+    )
+    contract = next(
+        c for c in _contracts(root, "m.cs:P") if c["symbol"].endswith(":P")
+    )
+    assert contract["columns"]["Name"] == "nm"
+
+
+def test_csharp_non_virtual_reference_type_is_relation(tmp_path):
+    root = tmp_path / "cs"
+    _write(
+        root,
+        "m.cs",
+        "using System.ComponentModel.DataAnnotations;\n"
+        "namespace X {\n"
+        "    public class Order {\n"
+        "        [Key]\n"
+        "        public int Id { get; set; }\n"
+        "        public Customer Customer { get; set; }\n"
+        "        public External External { get; set; }\n"
+        "    }\n"
+        "    public class Customer { public int Id { get; set; } }\n"
+        "    public class Db { public DbSet<External> Externals { get; set; } }\n"
+        "}\n",
+    )
+    contract = next(
+        c for c in _contracts(root, "m.cs:Order") if c["symbol"].endswith(":Order")
+    )
+    assert "N:1 Customer -> Customer" in contract["relations"]
+    assert "N:1 External -> External" in contract["relations"]
+    assert "Customer" not in contract["columns"]
+    assert "External" not in contract["columns"]

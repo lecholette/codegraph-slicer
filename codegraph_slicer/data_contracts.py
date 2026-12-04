@@ -34,9 +34,10 @@ _REL_CARDINALITY = {
 }
 
 _MAX_COLUMNS = 12
+_MAX_SCAN_LINE = 500
 _JAVA_PREAMBLE_PREFIXES = ("@", "//", "/*", "*")
 _CS_PREAMBLE_PREFIXES = ("[", "//", "/*", "*")
-_RS_PREAMBLE_PREFIXES = ("#", "//", "*")
+_RS_PREAMBLE_PREFIXES = ("#", "//", "/*", "*")
 _SNAKE_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 
@@ -98,7 +99,12 @@ def _snake_case(name: str) -> str:
 
 
 def _pluralize(name: str) -> str:
-    return f"{_snake_case(name)}s"
+    snake = _snake_case(name)
+    if len(snake) > 1 and snake.endswith("y") and snake[-2] not in "aeiou":
+        return f"{snake[:-1]}ies"
+    if snake.endswith(("s", "x", "z", "ch", "sh")):
+        return f"{snake}es"
+    return f"{snake}s"
 
 
 def _simple_name(symbol_id: str) -> str:
@@ -397,17 +403,21 @@ def _extract_python_orm_contract(symbol: str, path: str, body: str) -> DataContr
     )
 
 
-_CS_PROP_RE = re.compile(
-    r"^(?:public|internal|protected|private)\s+"
-    r"((?:(?:virtual|override|required|new|static|readonly|sealed|abstract|partial)\s+)*)"
-    r"([\w.<>,\[\]?\s]+?)\s+([A-Za-z_]\w*)\s*\{"
-)
 _CS_TYPE_DECL_RE = re.compile(r"\b(?:class|struct|interface|enum|record)\b")
 _CS_COLLECTION_RE = re.compile(
     r"^(?:I?Collection|I?List|IEnumerable|HashSet|DbSet)\s*<\s*([\w.]+)\s*>$"
 )
 _CS_TABLE_RE = re.compile(r"\[\s*Table\s*\(([^)]*)\)")
 _CS_COLUMN_ATTR_RE = re.compile(r'\[\s*Column\s*\(\s*"([^"]*)"')
+_CS_FQ_ORM_ATTR_RE = re.compile(
+    r"\[\s*System\.ComponentModel\.DataAnnotations(?:\.Schema)?\.(?:Column|Key)\b"
+)
+_CS_DBSET_RE = re.compile(r"\bDbSet\s*<\s*([\w.]+)\s*>")
+_CS_CLASS_DECL_RE = re.compile(r"\b(?:class|struct|record)\s+([A-Za-z_]\w*)")
+_CS_ACCESS = frozenset({"public", "internal", "protected", "private"})
+_CS_MODIFIERS = frozenset(
+    {"virtual", "override", "required", "new", "static", "readonly", "sealed", "abstract", "partial"}
+)
 _CS_SCALAR_TYPES = frozenset(
     {
         "string", "int", "long", "short", "byte", "bool", "float", "double",
@@ -418,16 +428,18 @@ _CS_SCALAR_TYPES = frozenset(
 )
 
 
-def _cs_relation(modifiers: str, ptype: str, fname: str) -> str | None:
+def _cs_relation(
+    modifiers: str, ptype: str, fname: str, known_types: set[str]
+) -> str | None:
     base = ptype.strip().rstrip("?")
     if coll_m := _CS_COLLECTION_RE.match(base):
         return f"1:N {fname} -> {coll_m.group(1).rsplit('.', 1)[-1]}"
-    if "virtual" not in modifiers:
-        return None
     simple = base.rsplit(".", 1)[-1]
     if base.lower() in _CS_SCALAR_TYPES or simple.lower() in _CS_SCALAR_TYPES:
         return None
-    return f"N:1 {fname} -> {simple}"
+    if simple in known_types or "virtual" in modifiers:
+        return f"N:1 {fname} -> {simple}"
+    return None
 
 
 def _cs_column_name(attrs: list[str], fname: str) -> str:
@@ -445,10 +457,11 @@ def _cs_record_member(
     columns: dict[str, str],
     relations: list[str],
     pii: list[str],
+    known_types: set[str],
 ) -> None:
     if any(attr.startswith("[NotMapped") for attr in attrs):
         return
-    if rel := _cs_relation(modifiers, ptype, fname):
+    if rel := _cs_relation(modifiers, ptype, fname, known_types):
         relations.append(rel)
         return
     col = _cs_column_name(attrs, fname)
@@ -457,33 +470,67 @@ def _cs_record_member(
         pii.append(col)
 
 
-def _cs_take_attrs(line: str, pending: list[str]) -> str:
+def _cs_take_attrs(line: str, pending: list[str]) -> tuple[str, str]:
     while line.startswith("["):
         end = line.find("]")
         if end < 0:
-            pending.append(line)
-            return ""
-        pending.append(line[: end + 1])
+            return "", line
+        pending.append(re.sub(r"\s+", " ", line[: end + 1]))
         line = line[end + 1 :].strip()
-    return line
+    return line, ""
 
 
-def _cs_scan_members(body: str) -> tuple[dict[str, str], list[str], list[str]]:
+def _cs_prop_parts(line: str) -> tuple[str, str, str] | None:
+    brace = line.find("{")
+    if brace < 0:
+        return None
+    parts = line[:brace].strip().split()
+    if len(parts) < 3 or parts[0] not in _CS_ACCESS:
+        return None
+    name = parts[-1]
+    if not name.isidentifier():
+        return None
+    idx = 1
+    mods: list[str] = []
+    while idx < len(parts) - 1 and parts[idx] in _CS_MODIFIERS:
+        mods.append(parts[idx])
+        idx += 1
+    ptype = " ".join(parts[idx:-1])
+    if not ptype:
+        return None
+    return " ".join(mods), ptype, name
+
+
+def _cs_scan_members(
+    body: str, known_types: set[str]
+) -> tuple[dict[str, str], list[str], list[str]]:
     columns: dict[str, str] = {}
     relations: list[str] = []
     pii: list[str] = []
     pending: list[str] = []
+    partial = ""
     for raw_line in body.splitlines():
-        line = _cs_take_attrs(raw_line.strip(), pending)
-        if not line:
+        line = raw_line.strip()
+        if partial:
+            if "]" not in line:
+                partial = f"{partial} {line}"
+                continue
+            close = line.find("]")
+            pending.append(re.sub(r"\s+", " ", f"{partial} {line[: close + 1]}"))
+            line = line[close + 1 :].strip()
+            partial = ""
+        line, partial = _cs_take_attrs(line, pending)
+        if partial or not line:
             continue
-        prop = _CS_PROP_RE.match(line)
-        if prop is None or _CS_TYPE_DECL_RE.search(line):
+        if _CS_TYPE_DECL_RE.search(line):
+            pending = []
+            continue
+        prop = _cs_prop_parts(line)
+        if prop is None:
             pending = []
             continue
         _cs_record_member(
-            pending, prop.group(1), prop.group(2).strip(), prop.group(3),
-            columns, relations, pii,
+            pending, prop[0], prop[1], prop[2], columns, relations, pii, known_types
         )
         pending = []
     return columns, relations, pii
@@ -496,20 +543,48 @@ def _cs_table_name(text: str, class_name: str) -> str:
     return class_name
 
 
+def _cs_known_types(file_text: str) -> set[str]:
+    names = set(_CS_CLASS_DECL_RE.findall(file_text))
+    names.update(t.rsplit(".", 1)[-1] for t in _CS_DBSET_RE.findall(file_text))
+    return names
+
+
+def _cs_has_orm_evidence(
+    body: str, file_text: str, header: str, class_name: str
+) -> bool:
+    if _CS_TABLE_RE.search(header):
+        return True
+    fully_qualified = bool(_CS_FQ_ORM_ATTR_RE.search(body))
+    if "[Column" not in body and "[Key" not in body and not fully_qualified:
+        return False
+    if "using System.ComponentModel.DataAnnotations" in file_text:
+        return True
+    if fully_qualified:
+        return True
+    if "DbContext" in file_text:
+        return True
+    return bool(
+        re.search(r"\bDbSet\s*<\s*" + re.escape(class_name) + r"\s*>", file_text)
+    )
+
+
 def _csharp_contract_for_row(store, symbol: _SymbolRecord) -> DataContract | None:
     preamble = "\n".join(_file_preamble_lines(store, symbol, _CS_PREAMBLE_PREFIXES))
     header = f"{preamble}\n{symbol.body[:400]}"
-    has_table = bool(_CS_TABLE_RE.search(header))
-    if not has_table and not ("[Column" in symbol.body or "[Key" in symbol.body):
+    file_text = _file_body(store, symbol)
+    class_name = _simple_name(symbol.symbol_id)
+    if not _cs_has_orm_evidence(symbol.body, file_text, header, class_name):
         return None
-    table = _cs_table_name(header, _simple_name(symbol.symbol_id))
-    columns, relations, pii = _cs_scan_members(symbol.body)
+    table = _cs_table_name(header, class_name)
+    columns, relations, pii = _cs_scan_members(
+        symbol.body, _cs_known_types(file_text)
+    )
     return _build_contract(symbol, table, columns, relations, pii)
 
 
 _GO_GORM_TAG_RE = re.compile(r'gorm:"([^"]*)"')
-_GO_FIELD_RE = re.compile(r"^([A-Za-z_]\w*)\s+(\S+)(?:\s+(`[^`]*`))?$")
 _GO_MODEL_TYPE_RE = re.compile(r"^(?:\[\])?\*?([A-Z]\w*)$")
+_GO_STRUCT_DECL_RE = re.compile(r"\btype\s+([A-Za-z_]\w*)\s+struct\s*\{")
 _GO_TABLE_FUNC_RE = (
     r"func\s*\(\s*(?:[A-Za-z_]\w*\s+)?\*?{name}\s*\)\s*TableName\s*\(\s*\)\s*string"
 )
@@ -534,31 +609,52 @@ def _go_struct_field_lines(body: str) -> list[str]:
 
 
 def _go_field_parts(line: str) -> tuple[str, str, str] | None:
-    m = _GO_FIELD_RE.match(line.strip())
-    if m is None:
+    line = line.strip()
+    if not line or len(line) > _MAX_SCAN_LINE:
         return None
-    return m.group(1), m.group(2), m.group(3) or ""
+    tick = line.find("`")
+    if tick >= 0:
+        end = line.rfind("`")
+        tag = line[tick + 1 : end] if end > tick else ""
+        head = line[:tick]
+    else:
+        tag = ""
+        head = line.split("//", 1)[0]
+    parts = head.split()
+    if len(parts) < 2:
+        return None
+    name, ftype = parts[0], parts[1]
+    if not name.isidentifier():
+        return None
+    return name, ftype, tag
 
 
-def _go_relation(fname: str, ftype: str) -> str | None:
+def _go_relation(
+    fname: str, ftype: str, opts: dict[str, str] | None, model_types: set[str]
+) -> str | None:
     m = _GO_MODEL_TYPE_RE.match(ftype)
     if m is None or m.group(1) == "Model":
         return None
+    target = m.group(1)
+    tagged = opts is not None and ("foreignKey" in opts or "references" in opts)
+    if not tagged and target not in model_types:
+        return None
     card = "1:N" if ftype.startswith("[]") else "N:1"
-    return f"{card} {fname} -> {m.group(1)}"
+    return f"{card} {fname} -> {target}"
 
 
 def _go_record_field(
     fname: str,
     ftype: str,
     opts: dict[str, str] | None,
+    model_types: set[str],
     columns: dict[str, str],
     relations: list[str],
     pii: list[str],
 ) -> None:
     if opts is not None and "-" in opts:
         return
-    if rel := _go_relation(fname, ftype):
+    if rel := _go_relation(fname, ftype, opts, model_types):
         relations.append(rel)
         return
     col = (opts or {}).get("column") or _snake_case(fname)
@@ -567,7 +663,9 @@ def _go_record_field(
         pii.append(col)
 
 
-def _go_scan_struct(body: str) -> tuple[bool, dict[str, str], list[str], list[str]]:
+def _go_scan_struct(
+    body: str, model_types: set[str]
+) -> tuple[bool, dict[str, str], list[str], list[str]]:
     columns: dict[str, str] = {}
     relations: list[str] = []
     pii: list[str] = []
@@ -578,8 +676,29 @@ def _go_scan_struct(body: str) -> tuple[bool, dict[str, str], list[str], list[st
             continue
         opts = _gorm_options(parts[2])
         has_gorm = has_gorm or opts is not None
-        _go_record_field(parts[0], parts[1], opts, columns, relations, pii)
+        _go_record_field(
+            parts[0], parts[1], opts, model_types, columns, relations, pii
+        )
     return has_gorm, columns, relations, pii
+
+
+def _go_gorm_model_types(file_text: str) -> set[str]:
+    names: set[str] = set()
+    for m in _GO_STRUCT_DECL_RE.finditer(file_text):
+        depth = 0
+        idx = m.end() - 1
+        while idx < len(file_text):
+            ch = file_text[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            idx += 1
+        if _GO_GORM_TAG_RE.search(file_text[m.end() : idx]):
+            names.add(m.group(1))
+    return names
 
 
 def _go_table_name(file_text: str, struct_name: str) -> str:
@@ -591,10 +710,12 @@ def _go_table_name(file_text: str, struct_name: str) -> str:
 
 
 def _go_contract_for_row(store, symbol: _SymbolRecord) -> DataContract | None:
-    has_gorm, columns, relations, pii = _go_scan_struct(symbol.body)
+    file_text = _file_body(store, symbol)
+    model_types = _go_gorm_model_types(file_text)
+    has_gorm, columns, relations, pii = _go_scan_struct(symbol.body, model_types)
     if not has_gorm:
         return None
-    table = _go_table_name(_file_body(store, symbol), _simple_name(symbol.symbol_id))
+    table = _go_table_name(file_text, _simple_name(symbol.symbol_id))
     return _build_contract(symbol, table, columns, relations, pii)
 
 
@@ -602,9 +723,12 @@ _RS_DIESEL_TABLE_RE = re.compile(r"diesel\s*\(\s*table_name\s*=\s*([\w:]+)")
 _RS_SQLX_RE = re.compile(r"\bsqlx\s*\(")
 _RS_FROM_ROW_RE = re.compile(r"derive\s*\([^)]*\bFromRow\b")
 _RS_BELONGS_RE = re.compile(r"diesel\s*\(\s*belongs_to\s*\(\s*([\w:]+)\s*\)")
-_RS_FIELD_RE = re.compile(
-    r"^(?:pub(?:\([^)]*\))?\s+)?(?:r#)?([A-Za-z_]\w*)\s*:\s*([^,]+?)\s*,?\s*$"
+_RS_FIELD_PREFIX_RE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?(?:r#)?")
+_RS_FIELD_RE = re.compile(r"^([A-Za-z_]\w*)\s*:\s*(\S.*)$")
+_RS_COLUMN_NAME_RE = re.compile(
+    r'column_name\s*=\s*(?:"([^"]*)"|([A-Za-z_]\w*))'
 )
+_RS_RENAME_RE = re.compile(r'\brename\s*=\s*"([^"]*)"')
 
 
 def _rust_has_marker(preamble: str) -> bool:
@@ -622,10 +746,17 @@ def _rust_table_name(preamble: str, struct_name: str) -> str:
 
 def _rust_column_name(attrs: list[str], fname: str) -> str:
     text = " ".join(attrs)
-    for pattern in (r'column_name\s*=\s*"([^"]*)"', r'\brename\s*=\s*"([^"]*)"'):
-        if m := re.search(pattern, text):
-            return m.group(1)
+    if m := _RS_COLUMN_NAME_RE.search(text):
+        return m.group(1) if m.group(1) is not None else m.group(2)
+    if m := _RS_RENAME_RE.search(text):
+        return m.group(1)
     return fname
+
+
+def _rust_strip_field_prefix(line: str) -> str:
+    m = _RS_FIELD_PREFIX_RE.match(line)
+    end = m.end() if m else 0
+    return line[end:].strip()
 
 
 def _rust_field_lines(body: str):
@@ -634,10 +765,19 @@ def _rust_field_lines(body: str):
         line = raw_line.strip()
         if not line:
             continue
+        if len(line) > _MAX_SCAN_LINE:
+            pending = []
+            continue
         if line.startswith("#["):
             pending.append(line)
             continue
-        field_m = _RS_FIELD_RE.match(line)
+        stripped = _rust_strip_field_prefix(line)
+        if stripped is None:
+            pending = []
+            continue
+        if stripped.endswith(","):
+            stripped = stripped[:-1].rstrip()
+        field_m = _RS_FIELD_RE.match(stripped)
         if field_m is None:
             pending = []
             continue
@@ -656,8 +796,22 @@ def _rust_scan_fields(body: str) -> tuple[dict[str, str], list[str]]:
     return columns, pii
 
 
+def _is_rust_comment(line: str) -> bool:
+    stripped = line.strip()
+    return stripped.startswith(("//", "/*", "*"))
+
+
+def _rust_preamble_text(store, symbol: _SymbolRecord) -> str:
+    lines = _file_preamble_lines(store, symbol, _RS_PREAMBLE_PREFIXES)
+    return "\n".join(
+        line
+        for line in lines
+        if len(line) <= _MAX_SCAN_LINE and not _is_rust_comment(line)
+    )
+
+
 def _rust_contract_for_row(store, symbol: _SymbolRecord) -> DataContract | None:
-    preamble = "\n".join(_file_preamble_lines(store, symbol, _RS_PREAMBLE_PREFIXES))
+    preamble = _rust_preamble_text(store, symbol)
     if not _rust_has_marker(preamble):
         return None
     table = _rust_table_name(preamble, _simple_name(symbol.symbol_id))
