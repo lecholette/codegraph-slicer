@@ -364,6 +364,149 @@ def _all_type_identifiers(data: bytes, node) -> list[tuple[str, int]]:
     return found
 
 
+def _java_type_members(data: bytes, root, module: str):
+    """Yield (type node, class symbol id, member nodes) for each type declaration."""
+    stack: list[tuple] = [(child, ()) for child in reversed(root.children)]
+    while stack:
+        node, scope = stack.pop()
+        if node.type not in _JAVA_TYPE_NODES:
+            stack.extend((child, scope) for child in reversed(node.children))
+            continue
+        ident = child_of_type(node, "identifier")
+        if ident is None:
+            continue
+        qual_parts = (*scope, node_text(data, ident))
+        body = child_of_type(
+            node, "class_body", "interface_body", "enum_body", "annotation_type_body"
+        )
+        members = []
+        for member in body.children if body is not None else ():
+            if member.type == "enum_body_declarations":
+                members.extend(member.children)
+            else:
+                members.append(member)
+        yield node, f"{module}:{'.'.join(qual_parts)}", members
+        stack.extend((member, qual_parts) for member in reversed(members))
+
+
+_JAVA_FIELD_TYPE_NODE_TYPES = (
+    "type_identifier",
+    "scoped_type_identifier",
+    "generic_type",
+    "array_type",
+    "integral_type",
+    "floating_point_type",
+    "boolean_type",
+)
+
+
+def _java_param_field_type(data: bytes, param) -> tuple[str, str] | None:
+    if param.type != "formal_parameter":
+        return None
+    ptype = child_of_type(param, *_JAVA_FIELD_TYPE_NODE_TYPES)
+    pident = child_of_type(param, "identifier")
+    base = _base_type_name(data, ptype)
+    if pident is None or base is None:
+        return None
+    return node_text(data, pident), base
+
+
+def _java_record_field_types(data: bytes, node) -> dict[str, str]:
+    out: dict[str, str] = {}
+    params = child_of_type(node, "formal_parameters")
+    for param in params.children if params is not None else ():
+        found = _java_param_field_type(data, param)
+        if found is not None:
+            out[found[0]] = found[1]
+    return out
+
+
+def _java_member_field_types(data: bytes, member) -> list[tuple[str, str]]:
+    if member.type != "field_declaration":
+        return []
+    ftype = child_of_type(member, *_JAVA_FIELD_TYPE_NODE_TYPES)
+    base = _base_type_name(data, ftype)
+    if base is None:
+        return []
+    out: list[tuple[str, str]] = []
+    for decl in member.children:
+        if decl.type != "variable_declarator":
+            continue
+        fident = child_of_type(decl, "identifier")
+        if fident is not None:
+            out.append((node_text(data, fident), base))
+    return out
+
+
+def _java_type_field_types(data: bytes, node) -> dict[str, str]:
+    """Declared field name -> base type name for one type declaration."""
+    if node.type == "record_declaration":
+        return _java_record_field_types(data, node)
+    body = child_of_type(
+        node, "class_body", "interface_body", "enum_body", "annotation_type_body"
+    )
+    out: dict[str, str] = {}
+    if body is None:
+        return out
+    for member in body.children:
+        for fname, ftype in _java_member_field_types(data, member):
+            out[fname] = ftype
+    return out
+
+
+def _collect_java_field_types_by_sid(
+    data: bytes, root, module: str
+) -> dict[str, dict[str, str]]:
+    """Map each type symbol id in the file to its declared field name -> type name."""
+    field_types: dict[str, dict[str, str]] = {}
+    for node, class_sid, _ in _java_type_members(data, root, module):
+        field_types[class_sid] = _java_type_field_types(data, node)
+    return field_types
+
+
+def _java_bind_loop_and_catch_types(data: bytes, root_expr, local_types: dict[str, str]) -> None:
+    """Bind enhanced-for and catch parameter names to their declared types."""
+    for desc in scoped_descendants(root_expr, {*_JAVA_TYPE_NODES, "lambda_expression"}):
+        if desc.type not in {"enhanced_for_statement", "catch_clause"}:
+            continue
+        holder = (
+            child_of_type(desc, "catch_formal_parameter")
+            if desc.type == "catch_clause"
+            else desc
+        )
+        if holder is None:
+            continue
+        ptype = child_of_type(holder, *_JAVA_FIELD_TYPE_NODE_TYPES)
+        ident = child_of_type(holder, "identifier")
+        if ident is not None:
+            local_types[node_text(data, ident)] = _base_type_name(data, ptype) or "?"
+
+
+def _java_write_target_ids(desc) -> set[int]:
+    if desc.type == "assignment_expression" and desc.children:
+        # Only the outermost lvalue is written; `a.b.c = x` still reads `a.b`.
+        return {desc.children[0].id}
+    if desc.type == "update_expression":
+        return {node.id for node in descendants(desc)}
+    if desc.type == "variable_declarator" and desc.children:
+        return {desc.children[0].id}
+    if desc.type == "enhanced_for_statement":
+        return {child.id for child in desc.children if child.type == "identifier"}
+    return set()
+
+
+def _java_read_write_ids(root_expr) -> set[int]:
+    """Node ids in assignment-target position (writes, not reads)."""
+    write_ids: set[int] = set()
+    for desc in scoped_descendants(
+        root_expr,
+        {*_JAVA_TYPE_NODES, "lambda_expression"},
+        {"lambda_expression"},
+    ):
+        write_ids |= _java_write_target_ids(desc)
+    return write_ids
+
+
 def _has_test_annotation(data: bytes, modifiers_node) -> bool:
     if modifiers_node is None:
         return False
@@ -375,6 +518,191 @@ def _has_test_annotation(data: bytes, modifiers_node) -> bool:
                 if name in _TEST_ANNOTATIONS:
                     return True
     return False
+
+
+def _java_field_symbols(data: bytes, member, class_sid: str, lines) -> list:
+    sig = signature_before_body(data, member, None)
+    s_line = start_line(member)
+    out = []
+    for decl in member.children:
+        if decl.type != "variable_declarator":
+            continue
+        fident = child_of_type(decl, "identifier")
+        if fident is None:
+            continue
+        e_line = end_line(decl)
+        out.append(
+            Symbol(
+                f"{class_sid}.{node_text(data, fident)}",
+                "field",
+                sig,
+                "\n".join(lines[s_line - 1 : e_line]),
+                s_line,
+                e_line,
+                1,
+            )
+        )
+    return out
+
+
+def _java_field_symbols_for_file(data: bytes, root, module: str, lines) -> list:
+    symbols = []
+    for _, class_sid, members in _java_type_members(data, root, module):
+        for member in members:
+            if member.type == "field_declaration":
+                symbols.extend(_java_field_symbols(data, member, class_sid, lines))
+    return symbols
+
+
+_JAVA_NON_READ_PARENT = {
+    "field_access",
+    "method_invocation",
+    "scoped_identifier",
+    "variable_declarator",
+    "formal_parameter",
+    "spread_parameter",
+    "label",
+    "break_statement",
+    "continue_statement",
+    "marker_annotation",
+    "annotation",
+    "element_value_pair",
+    "enhanced_for_statement",
+}
+
+
+def _java_local_owner(raw_type, ctx):
+    """Resolve a declared type name to (owner key, declared field map or None)."""
+    enclosing_types = ctx[2]
+    field_types_by_sid = ctx[5]
+    resolve_type_ref = ctx[6]
+    module, package, wildcard_pkgs = ctx[7], ctx[8], ctx[9]
+    if not raw_type or raw_type == "?":
+        return None, None
+    resolved = resolve_type_ref(raw_type, enclosing_types)
+    if not resolved:
+        return None, None
+    simple = raw_type.rsplit(".", 1)[-1]
+    if ":" in resolved:
+        return resolved, field_types_by_sid.get(resolved)
+    if resolved.startswith(f"{module}{MODULE_END}") and package and not wildcard_pkgs:
+        # Unimported sibling in the same package: Java puts it in its own file.
+        sibling = f"{package}.{simple}"
+        return f"{sibling}:{simple}", None
+    # Cross-file type: only the module is known, so field membership cannot be
+    # checked locally; emit optimistically (the store rebinds by symbol id).
+    return f"{resolved}.{simple}", None
+
+
+def _java_identifier_owner(obj, ctx):
+    data = ctx[0]
+    field_types = ctx[3]
+    local_types = ctx[4]
+    name = node_text(data, obj)
+    raw = local_types.get(name) or field_types.get(name)
+    if raw and raw != "?":
+        return _java_local_owner(raw, ctx)
+    if obj.type == "scoped_identifier" or name.rsplit(".", 1)[-1][:1].isupper():
+        return _java_local_owner(name, ctx)
+    return None, None
+
+
+def _java_chain_receiver_type(obj, ctx, memo=None, depth=0):
+    """Type of `a.b`: field b's declared type on a's type."""
+    data = ctx[0]
+    children = [child for child in obj.children if child.type != "."]
+    if len(children) != 2 or children[1].type != "identifier":
+        return None, None
+    key, field_map = _java_receiver_type(children[0], ctx, memo, depth + 1)
+    if not key or field_map is None:
+        return None, None
+    return _java_local_owner(field_map.get(node_text(data, children[1])), ctx)
+
+
+def _java_receiver_type(obj, ctx, memo=None, depth=0):
+    """Owner key (symbol id or module-qualified type) and declared fields of an expression."""
+    if obj is None or depth > 32:
+        return None, None
+    if memo is None:
+        memo = {}
+    cached = memo.get(obj.id)
+    if cached is not None:
+        return cached
+    result = _java_receiver_type_uncached(obj, ctx, memo, depth)
+    memo[obj.id] = result
+    return result
+
+
+def _java_receiver_type_uncached(obj, ctx, memo, depth):
+    data = ctx[0]
+    class_sid = ctx[1]
+    field_types = ctx[3]
+    field_types_by_sid = ctx[5]
+    if obj.type in {"identifier", "scoped_identifier"}:
+        return _java_identifier_owner(obj, ctx)
+    if obj.type == "this":
+        types = {**field_types_by_sid.get(class_sid, {}), **field_types}
+        return class_sid, types
+    if obj.type == "field_access":
+        return _java_chain_receiver_type(obj, ctx, memo, depth)
+    if obj.type == "object_creation_expression":
+        ctype = child_of_type(obj, *_JAVA_FIELD_TYPE_NODE_TYPES)
+        return _java_local_owner(_base_type_name(data, ctype), ctx)
+    if obj.type == "parenthesized_expression":
+        inner = next((child for child in obj.children if child.type not in {"(", ")"}), None)
+        return _java_receiver_type(inner, ctx, memo, depth + 1)
+    if obj.type == "cast_expression":
+        ctype = child_of_type(obj, *_JAVA_FIELD_TYPE_NODE_TYPES)
+        return _java_local_owner(_base_type_name(data, ctype), ctx)
+    if obj.type == "array_access" and obj.children:
+        return _java_receiver_type(obj.children[0], ctx, memo, depth + 1)
+    return None, None
+
+
+def _java_read_field_access_target(node, ctx) -> str | None:
+    data = ctx[0]
+    children = [child for child in node.children if child.type != "."]
+    if len(children) != 2 or children[1].type != "identifier":
+        return None
+    obj, prop = children
+    fname = node_text(data, prop)
+    key, field_map = _java_receiver_type(obj, ctx)
+    if not key:
+        return None
+    if field_map is not None and fname not in field_map:
+        return None
+    return f"{key}.{fname}"
+
+
+def _java_read_edge_for_node(desc, write_ids, ctx) -> tuple[str, int] | None:
+    data = ctx[0]
+    class_sid = ctx[1]
+    local_types = ctx[4]
+    field_types_by_sid = ctx[5]
+    if desc.type == "field_access":
+        if desc.id in write_ids:
+            return None
+        target = _java_read_field_access_target(desc, ctx)
+        return (target, start_line(desc)) if target else None
+    if desc.type != "identifier" or desc.id in write_ids:
+        return None
+    if desc.parent is not None and desc.parent.type in _JAVA_NON_READ_PARENT:
+        return None
+    name = node_text(data, desc)
+    if name in local_types or name not in field_types_by_sid.get(class_sid, {}):
+        return None
+    return (f"{class_sid}.{name}", start_line(desc))
+
+
+def _java_read_edges(root_expr, owner_sid: str, ctx) -> list:
+    """READS edges for field reads; assignment targets are writes, not reads."""
+    write_ids = _java_read_write_ids(root_expr)
+    out = []
+    for desc in scoped_descendants(root_expr, _JAVA_TYPE_NODES):
+        found = _java_read_edge_for_node(desc, write_ids, ctx)
+        if found is not None:
+            out.append(Edge(owner_sid, found[0], "READS", found[1]))
+    return out
 
 
 def extract_java_file(
@@ -391,7 +719,9 @@ def extract_java_file(
     block_nodes: list = []
 
     imports: dict[str, str] = {}
+    wildcard_pkgs: set[str] = set()
     local_types_defined: dict[str, str] = {}
+    field_types_by_sid = _collect_java_field_types_by_sid(data, root, module)
     pkg_scope = package or "__default_pkg__"
 
     edges.append(Edge(module, pkg_scope, "WILDCARD_IMPORT", 0))
@@ -438,6 +768,7 @@ def extract_java_file(
         if file_is_test:
             edges.append(Edge(f"{module}:", imp_target, "TESTS", line))
         if is_wildcard:
+            wildcard_pkgs.add(imp_target)
             edges.append(Edge(module, imp_target, "WILDCARD_IMPORT", 0))
         else:
             short = imp_target.rsplit(".", 1)[-1]
@@ -649,6 +980,7 @@ def extract_java_file(
         superclass_target: str | None,
         in_test: bool,
     ):
+        _java_bind_loop_and_catch_types(data, root_expr, local_types)
         for desc in scoped_descendants(
             root_expr,
             {*_JAVA_TYPE_NODES, "lambda_expression"},
@@ -844,6 +1176,24 @@ def extract_java_file(
             superclass_target,
             in_test,
         )
+        edges.extend(
+            _java_read_edges(
+                body_block,
+                sid,
+                (
+                    data,
+                    class_sid,
+                    enclosing_types,
+                    field_types,
+                    local_types,
+                    field_types_by_sid,
+                    resolve_type_ref,
+                    module,
+                    package,
+                    wildcard_pkgs,
+                ),
+            )
+        )
 
     def _handle_method_invocation(
         call_node,
@@ -961,6 +1311,7 @@ def extract_java_file(
         if child.type in _JAVA_TYPE_NODES:
             visit_type_decl(child, [])
 
+    symbols.extend(_java_field_symbols_for_file(data, root, module, lines))
     skeleton = build_brace_skeleton(data, block_nodes)
     symbols.insert(
         0, Symbol(f"{module}:", "module", module, text, 1, max(1, len(lines)), 1)

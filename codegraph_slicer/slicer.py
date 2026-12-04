@@ -978,9 +978,11 @@ def _target_item_with_preamble(
     }
 
 
-def _is_test_symbol(row):
+def _is_test_symbol(row, store=None):
     path = row["file_path"].replace("\\", "/")
     if is_test_path(path):
+        return True
+    if store is not None and store.is_test_file(path):
         return True
     parts = path.split("/")
     name = parts[-1]
@@ -1199,7 +1201,7 @@ def _recover_chained_callers(store, row, chosen, all_target_in_test, callers, ca
         csid = related["symbol_id"]
         if csid in chosen or related["kind"] not in {"function", "async_function", "method"}:
             continue
-        if not all_target_in_test and _is_test_symbol(related):
+        if not all_target_in_test and _is_test_symbol(related, store):
             continue
         diag_target = related["diag_target"]
         if not (
@@ -1924,6 +1926,29 @@ def _collect_interface_method_seeds(store, sid: str, pub_short_names: set[str]) 
     return iface_methods
 
 
+def _class_member_type_seeds(store, sid: str, row: dict) -> list[str]:
+    """DEFINES targets nested inside the class declaration.
+
+    In Java/TS/Python methods live inside the class body, so their type usage is
+    part of the class. In Go/Rust methods are separate symbols in other ranges;
+    seeding the type closure through them would pull the whole package's types
+    into the anchor's required definitions. Only members whose span is contained
+    in the class span are true declaration members.
+    """
+    return [
+        m["symbol_id"]
+        for m in store.rows(
+            """SELECT s.symbol_id, s.file_path, s.start_line, s.end_line FROM edges e
+               JOIN symbols s ON s.symbol_id=e.target_id
+               WHERE e.source_id=? AND e.kind='DEFINES'""",
+            (sid,),
+        )
+        if m["file_path"] == row["file_path"]
+        and m["start_line"] >= row["start_line"]
+        and m["end_line"] <= row["end_line"]
+    ]
+
+
 def _collect_class_call_seeds(store, sid: str, row: dict) -> tuple[list[str], list[str]]:
     if row["kind"] != "class":
         return [sid], [sid]
@@ -2179,6 +2204,210 @@ def _condense_or_drop_depth2_types(
     return required
 
 
+def _compact_field_reader_text(text: str) -> str:
+    """Collapse a verbose field-readers entry to reader ids only.
+
+    Verbose entries start with the field's ``file:start-end`` and signature, then
+    one ``<- symbol (file:line) :: signature`` line per read edge. Reader identity
+    is what callers need; the locations and signatures are what make a class with
+    many fields overflow. Repeated reads by the same symbol collapse to one line
+    with a count, e.g. ``<- pkg:Class.method (x3)``.
+    """
+    if " :: " not in text:
+        return text
+    counts: dict[str, int] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("<- "):
+            continue
+        symbol = stripped[3:].split(" (", 1)[0].strip()
+        if symbol:
+            counts[symbol] = counts.get(symbol, 0) + 1
+    if not counts:
+        return text
+    return "\n".join(
+        f"<- {symbol} (x{count})" if count > 1 else f"<- {symbol}"
+        for symbol, count in counts.items()
+    )
+
+
+def _compact_field_readers_for_budget(sections, result_fn, required, max_tokens):
+    """Shrink field-reader groups to reader ids before any group is dropped."""
+    entries = sections.get("field_readers", [])
+    changed = False
+    for entry in entries:
+        compact = _compact_field_reader_text(entry["text"])
+        if compact != entry["text"]:
+            entry["text"] = compact
+            changed = True
+    return result_fn() if changed else required
+
+
+def _drop_field_readers_for_budget(sections, result_fn, required, max_tokens):
+    """Last resort: drop whole reader groups only after compaction cannot fit."""
+    entries = sorted(
+        sections.get("field_readers", []), key=lambda e: (-len(e["text"]), e["symbol"])
+    )
+    for entry in entries:
+        if required["tokens"] <= max_tokens:
+            break
+        sections["field_readers"] = [
+            e for e in sections["field_readers"] if e["symbol"] != entry["symbol"]
+        ]
+        required = result_fn()
+    return required
+
+
+def _condense_types_for_budget(
+    sections, types, type_depths, item_fn, result_fn, required, max_tokens
+):
+    """Reduce a class anchor's type closure to signatures (then drop far types).
+
+    Single-anchor slices do not take the multi-anchor condensation path, so a
+    large Go struct with a deep type closure can exhaust the budget even though
+    its own declaration fits.
+    """
+    entries = sorted(
+        (e for e in sections["types_and_schemas"] if e["symbol"] in types),
+        key=lambda e: (-type_depths.get(e["symbol"], 1), -len(e["text"]), e["symbol"]),
+    )
+    far = [e for e in entries if type_depths.get(e["symbol"], 1) > 1]
+    required = _condense_depth2_types_to_signatures(
+        far, sections, types, item_fn, result_fn, required, max_tokens
+    )
+    if required["tokens"] > max_tokens:
+        required = _drop_depth2_types(far, sections, result_fn, required, max_tokens)
+    if required["tokens"] > max_tokens:
+        required = _condense_depth2_types_to_signatures(
+            entries, sections, types, item_fn, result_fn, required, max_tokens
+        )
+    return required
+
+
+def _fit_required_sections(
+    chosen, sections, types, type_depths, item_fn, result_fn, required, max_tokens
+):
+    if len(chosen) != 1 or required["tokens"] <= max_tokens:
+        return required
+    required = _compact_field_readers_for_budget(
+        sections, result_fn, required, max_tokens
+    )
+    if required["tokens"] <= max_tokens:
+        return required
+    required = _condense_types_for_budget(
+        sections, types, type_depths, item_fn, result_fn, required, max_tokens
+    )
+    if required["tokens"] <= max_tokens:
+        return required
+    return _drop_field_readers_for_budget(
+        sections, result_fn, required, max_tokens
+    )
+
+
+def _implementor_entries(store, chosen) -> list[dict]:
+    implementors: dict[str, dict] = {}
+    for sid, row in sorted(chosen.items()):
+        if row["kind"] != "class":
+            continue
+        for related in store.rows(
+            """SELECT s.* FROM symbols s JOIN edges e
+                ON s.symbol_id=e.source_id WHERE e.target_id=? AND e.kind='INHERITS'""",
+            (sid,),
+        ):
+            if related["symbol_id"] not in chosen:
+                if not _is_test_symbol(related, store):
+                    implementors[related["symbol_id"]] = related
+    return [
+        _slice_item(r, False)
+        for r in sorted(
+            implementors.values(),
+            key=lambda r: (r["file_path"], r["start_line"], r["symbol_id"]),
+        )
+    ]
+
+
+def _chosen_field_rows(store, chosen) -> list[tuple[str, str, int, int, str]]:
+    """(field symbol id, file, start line, end line, signature) for chosen fields/classes."""
+    fields: dict[str, tuple[str, int, int, str]] = {}
+    for sid, row in sorted(chosen.items()):
+        if row["kind"] == "field":
+            fields[sid] = (
+                row["file_path"],
+                row["start_line"],
+                row["end_line"],
+                row["signature"],
+            )
+            continue
+        if row["kind"] != "class":
+            continue
+        for frow in store.rows(
+            """SELECT * FROM symbols WHERE file_path=? AND kind='field'
+               AND start_line>=? AND end_line<=? ORDER BY start_line, symbol_id""",
+            (row["file_path"], row["start_line"], row["end_line"]),
+        ):
+            if frow["qualname"].rpartition(".")[0] == row["qualname"]:
+                fields[frow["symbol_id"]] = (
+                    frow["file_path"],
+                    frow["start_line"],
+                    frow["end_line"],
+                    frow["signature"],
+                )
+    return [(sid, *fields[sid]) for sid in sorted(fields, key=lambda s: (fields[s][0], fields[s][1], s))]
+
+
+def _field_reader_lines(store, field_sid: str, location: tuple[str, int, int, str]) -> list[str]:
+    file_path, start_line, end_line, signature = location
+    readers = store.rows(
+        """SELECT s.symbol_id AS symbol_id, s.file_path AS file_path,
+                  s.signature AS signature, e.line AS line
+           FROM edges e JOIN symbols s ON s.symbol_id=e.source_id
+           WHERE e.target_id=? AND e.kind='READS'
+           ORDER BY s.file_path, e.line, s.symbol_id""",
+        (field_sid,),
+    )
+    if not readers:
+        return []
+    lines = [f"{file_path}:{start_line}-{end_line}", signature]
+    lines.extend(
+        f"  <- {r['symbol_id']} ({r['file_path']}:{r['line']}) :: {r['signature']}"
+        for r in readers
+    )
+    return lines
+
+
+def _field_reader_entries(store, chosen) -> list[dict]:
+    """Field reads grouped per field: reader symbol id, file:line, and signature."""
+    entries: list[dict] = []
+    for field_sid, file_path, start_line, end_line, signature in _chosen_field_rows(store, chosen):
+        lines = _field_reader_lines(store, field_sid, (file_path, start_line, end_line, signature))
+        if not lines:
+            continue
+        entries.append({"symbol": field_sid, "text": "\n".join(lines)})
+    return entries
+
+
+def _without_empty(**sections) -> dict:
+    return {name: items for name, items in sections.items() if items}
+
+
+def _ordered_sections(
+    types_and_schemas: list,
+    upstream_callers: list,
+    target_implementations: list,
+    downstream_dependencies: list,
+    implementors: list,
+    field_readers: list,
+) -> dict:
+    ordered = {
+        "types_and_schemas": types_and_schemas,
+        "upstream_callers": upstream_callers,
+        "target_implementations": target_implementations,
+    }
+    ordered.update(_without_empty(implementors=implementors, field_readers=field_readers))
+    ordered["downstream_dependencies"] = downstream_dependencies
+    return ordered
+
+
 def _verified_overflow_budget(
     store,
     anchors,
@@ -2238,7 +2467,7 @@ def _slice_context_in_snapshot(
         )
     }
     item = _slice_item
-    all_target_in_test = all(_is_test_symbol(r) for r in chosen.values())
+    all_target_in_test = all(_is_test_symbol(r, store) for r in chosen.values())
     types = {}
     type_depths: dict[str, int] = {}
     callers = {}
@@ -2285,11 +2514,7 @@ def _slice_context_in_snapshot(
                     type_depths.setdefault(enclosing_class_sid, 1)
                     enclosing_py_classes.add(enclosing_class_sid)
         elif row["kind"] == "class":
-            for mrow in store.rows(
-                "SELECT target_id FROM edges WHERE source_id=? AND kind='DEFINES'",
-                (sid,),
-            ):
-                type_seeds.append(mrow["target_id"])
+            type_seeds.extend(_class_member_type_seeds(store, sid, row))
         for seed_id in type_seeds:
             for related in store.rows(
                 """WITH RECURSIVE closure(node,depth) AS (
@@ -2318,7 +2543,7 @@ def _slice_context_in_snapshot(
                 (c_seed,),
             ):
                 csid = related["symbol_id"]
-                if csid not in chosen and (all_target_in_test or not _is_test_symbol(related)):
+                if csid not in chosen and (all_target_in_test or not _is_test_symbol(related, store)):
                     callers[csid] = related
                     caller_lines.setdefault(csid, set()).add(related["call_line"])
         _recover_chained_callers(store, row, chosen, all_target_in_test, callers, caller_lines)
@@ -2329,8 +2554,21 @@ def _slice_context_in_snapshot(
                     ORDER BY s.symbol_id""",
                 (d_seed,),
             ):
-                if related["symbol_id"] not in chosen and related["symbol_id"] not in types:
+                if (
+                    related["symbol_id"] not in chosen
+                    and related["symbol_id"] not in types
+                    and (all_target_in_test or not _is_test_symbol(related, store))
+                ):
                     callees[related["symbol_id"]] = related
+
+    sections = _ordered_sections(
+        sections["types_and_schemas"],
+        sections["upstream_callers"],
+        sections["target_implementations"],
+        sections["downstream_dependencies"],
+        _implementor_entries(store, chosen),
+        _field_reader_entries(store, chosen),
+    )
 
     def _is_enclosed_by_chosen(cand_row) -> bool:
         if f"{cand_row['module']}:" in chosen:
@@ -2604,6 +2842,9 @@ def _slice_context_in_snapshot(
         required = _condense_or_drop_depth2_types(
             sections, types, type_depths, item, result, required, max_tokens
         )
+    required = _fit_required_sections(
+        chosen, sections, types, type_depths, item, result, required, max_tokens
+    )
     if required["tokens"] > max_tokens and any(
         totals[name] > len(sections[name])
         for name in ("upstream_callers", "downstream_dependencies")

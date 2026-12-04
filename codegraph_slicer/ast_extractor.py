@@ -63,7 +63,8 @@ class FileAnalysis:
 # The import system, not attribute lookup on `pkg`, finds the part before it.
 MODULE_END = "|"
 TS_JS_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
-SUPPORTED_EXTENSIONS = (".py", ".java", ".cs", *TS_JS_EXTENSIONS)
+SUPPORTED_EXTENSIONS = (".py", ".java", ".cs", ".go", *TS_JS_EXTENSIONS, ".rs")
+RUST_EXTENSIONS = (".rs",)
 _EXCLUDED_SUFFIXES = (".d.ts", ".min.js", ".bundle.js")
 _TS_JS_TEST_SUFFIXES = tuple(
     f"{tag}{ext}" for tag in (".test", ".spec") for ext in TS_JS_EXTENSIONS
@@ -112,7 +113,11 @@ def is_test_path(path: str) -> bool:
             any(part in {"test", "tests", "__tests__", "spec", "specs"} for part in parts[:-1])
             or name.endswith(_TS_JS_TEST_SUFFIXES)
         )
-    return False
+    if path.endswith(".go"):
+        return name.endswith("_test.go")
+    return path.endswith(RUST_EXTENSIONS) and any(
+        part in {"tests", "benches"} for part in parts[:-1]
+    )
 
 
 def plain_target(target: str) -> str:
@@ -261,6 +266,98 @@ class _Strip(ast.NodeTransformer):
     visit_AsyncFunctionDef = _function
 
 
+def _py_class_level_fields(cls_node) -> list[tuple[str, ast.stmt]]:
+    out: list[tuple[str, ast.stmt]] = []
+    for member in cls_node.body:
+        target = None
+        if isinstance(member, ast.AnnAssign):
+            target = member.target
+        elif isinstance(member, ast.Assign) and len(member.targets) == 1:
+            target = member.targets[0]
+        if isinstance(target, ast.Name):
+            out.append((target.id, member))
+    return out
+
+
+def _py_self_assigned_fields(fn_node) -> list[tuple[str, ast.stmt]]:
+    """Attributes assigned on the first parameter (`self`) anywhere in a method."""
+    args = [*fn_node.args.posonlyargs, *fn_node.args.args]
+    self_name = args[0].arg if args else "self"
+    out: list[tuple[str, ast.stmt]] = []
+    for stmt in ast.walk(fn_node):
+        if isinstance(stmt, ast.AnnAssign):
+            targets = [stmt.target]
+        elif isinstance(stmt, ast.Assign):
+            targets = stmt.targets
+        else:
+            continue
+        for tgt in targets:
+            if (
+                isinstance(tgt, ast.Attribute)
+                and isinstance(tgt.value, ast.Name)
+                and tgt.value.id == self_name
+            ):
+                out.append((tgt.attr, stmt))
+    return out
+
+
+def _py_class_field_declarations(tree, module: str) -> dict[str, list[tuple[str, ast.stmt]]]:
+    """Map each top-level class symbol id to its field declarations, in first-seen order."""
+    out: dict[str, list[tuple[str, ast.stmt]]] = {}
+    for stmt in tree.body:
+        if not isinstance(stmt, ast.ClassDef):
+            continue
+        ordered: dict[str, ast.stmt] = {}
+        for fname, node in _py_class_level_fields(stmt):
+            ordered.setdefault(fname, node)
+        for member in stmt.body:
+            if not isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for fname, node in _py_self_assigned_fields(member):
+                ordered.setdefault(fname, node)
+        out[f"{module}:{stmt.name}"] = list(ordered.items())
+    return out
+
+
+def _py_field_symbols(field_decls, lines: list[str]) -> list[Symbol]:
+    out: list[Symbol] = []
+    for csid, decls in field_decls.items():
+        for fname, node in decls:
+            s_line = node.lineno
+            e_line = node.end_lineno or s_line
+            body = "\n".join(lines[s_line - 1 : e_line])
+            sig = body.splitlines()[0].strip() if body else fname
+            out.append(Symbol(f"{csid}.{fname}", "field", sig, body, s_line, e_line, 1))
+    return out
+
+
+def _py_is_class_reference(owner: str) -> bool:
+    """True for an imported dotted/import-tagged class reference (not a module)."""
+    if not owner or owner.endswith(MODULE_END):
+        return False
+    simple = owner.rsplit("|", 1)[-1].rsplit(".", 1)[-1]
+    return bool(simple) and simple[0].isupper() and ("|" in owner or ":" in owner)
+
+
+def _py_record_attribute_read(
+    node, expr_types, edge_sink, owner_fn, class_field_names, allow_cross_file=False
+) -> None:
+    """Emit a READS edge for a loaded attribute whose receiver type owns that field."""
+    if not isinstance(node.ctx, ast.Load):
+        return
+    for owner in expr_types(node.value):
+        names = class_field_names.get(owner)
+        if names is None:
+            # Imported class: field declarations live in another file, so trust the
+            # access unless it is a call callee (method access) or a private name.
+            if allow_cross_file and not node.attr.startswith("_") and _py_is_class_reference(owner):
+                edge_sink.append(Edge(owner_fn(), f"{owner}.{node.attr}", "READS", node.lineno))
+            continue
+        if node.attr not in names:
+            continue
+        edge_sink.append(Edge(owner_fn(), f"{owner}.{node.attr}", "READS", node.lineno))
+
+
 def detect_layout(paths) -> tuple[str, frozenset[str]]:
     """Return the import root ("src/" or "") and the top-level packages it holds."""
     paths = set(paths)
@@ -278,27 +375,60 @@ def detect_layout(paths) -> tuple[str, frozenset[str]]:
     return source_root, packages
 
 
+def _dispatch_java(path, source, source_root, path_aliases, go_module, root):
+    from .java_extractor import extract_java_file
+
+    return extract_java_file(path, source, source_root)
+
+
+def _dispatch_ts_js(path, source, source_root, path_aliases, go_module, root):
+    from .ts_extractor import extract_typescript_file
+
+    return extract_typescript_file(path, source, source_root, path_aliases)
+
+
+def _dispatch_go(path, source, source_root, path_aliases, go_module, root):
+    from .go_extractor import extract_go_file
+
+    return extract_go_file(path, source, source_root, go_module)
+
+
+def _dispatch_rust(path, source, source_root, path_aliases, go_module, root):
+    from .rust_extractor import extract_rust_file
+
+    return extract_rust_file(path, source, source_root, root)
+
+
+def _dispatch_csharp(path, source, source_root, path_aliases, go_module, root):
+    from .csharp_extractor import extract_csharp_file
+
+    return extract_csharp_file(path, source, source_root)
+
+
+_EXTENSION_EXTRACTORS = {
+    ".rs": _dispatch_rust,
+    ".cs": _dispatch_csharp,
+    ".java": _dispatch_java,
+    ".go": _dispatch_go,
+    **{ext: _dispatch_ts_js for ext in TS_JS_EXTENSIONS},
+}
+
+
 def extract_file(
     path: str,
     source: bytes,
     packages: frozenset[str] = frozenset(),
     source_root: str = "",
     path_aliases: dict[str, str] | None = None,
+    go_module: str = "",
+    *,
+    root: str = "",
 ) -> FileAnalysis:
     """Extract one file; string constants naming a module in `packages` become IMPORTS."""
     valid_path(path)
-    if path.endswith(".java"):
-        from .java_extractor import extract_java_file
-
-        return extract_java_file(path, source, source_root)
-    if path.endswith(".cs"):
-        from .csharp_extractor import extract_csharp_file
-
-        return extract_csharp_file(path, source, source_root)
-    if path.endswith(TS_JS_EXTENSIONS):
-        from .ts_extractor import extract_typescript_file
-
-        return extract_typescript_file(path, source, source_root, path_aliases)
+    extension_extractor = _EXTENSION_EXTRACTORS.get(PurePosixPath(path).suffix)
+    if extension_extractor is not None:
+        return extension_extractor(path, source, source_root, path_aliases, go_module, root)
     if b"\0" in source:
         raise CodeGraphParseError(f"binary source: {path}")
     try:
@@ -309,6 +439,10 @@ def extract_file(
         raise CodeGraphParseError(f"cannot parse {path}: {exc}") from exc
     module = module_name(path, source_root)
     package = module if path.endswith("/__init__.py") else module.rpartition(".")[0]
+    class_field_decls = _py_class_field_declarations(tree, module)
+    class_field_names = {
+        csid: {fname for fname, _ in decls} for csid, decls in class_field_decls.items()
+    }
     lines = text.splitlines()
     source_lines = _source_lines(text)
     symbols: list[Symbol] = []
@@ -803,6 +937,21 @@ def extract_file(
         return (primary,)
 
     class Visitor(ast.NodeVisitor):
+        def __init__(self, class_field_names):
+            self.class_field_names = class_field_names
+            self._call_callees: set[int] = set()
+
+        def visit_Attribute(self, node):
+            _py_record_attribute_read(
+                node,
+                _expr_types,
+                edges,
+                owner,
+                self.class_field_names,
+                allow_cross_file=id(node) not in self._call_callees,
+            )
+            self.generic_visit(node)
+
         def visit_Import(self, node):
             for alias in node.names:
                 emit(alias.name + MODULE_END, "IMPORTS", node.lineno)
@@ -1203,7 +1352,9 @@ def extract_file(
                     arg_ref = reference(arg)
                     if not arg_ref.startswith("?") and arg_ref in local_function_sids:
                         emit(arg_ref, "CALLS", getattr(arg, "lineno", node.lineno))
+            self._call_callees.add(id(node.func))
             self.generic_visit(node)
+            self._call_callees.discard(id(node.func))
 
         def visit_Constant(self, node):
             if (
@@ -1443,7 +1594,8 @@ def extract_file(
                 for ft in fts:
                     edges.append(Edge(f"{csid}.{fname}", ft, "FIELD_TYPE", 0))
 
-    Visitor().visit(tree)
+    Visitor(class_field_names).visit(tree)
+    symbols.extend(_py_field_symbols(class_field_decls, lines))
     # _Strip mutates in place; `tree` is not read after this point, so no defensive deepcopy.
     skeleton = ast.unparse(_Strip().visit(tree)) + "\n"
     symbols.insert(

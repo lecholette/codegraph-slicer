@@ -52,19 +52,13 @@ def _hybrid_text(value: object) -> str:
 
 
 def _fence_lang(path: str) -> str:
-    if path.endswith(".java"):
-        return "java"
     if path.endswith(".cs"):
         return "csharp"
     if path.endswith(".tsx"):
         return "tsx"
-    if path.endswith(".ts"):
-        return "typescript"
     if path.endswith(".jsx"):
         return "jsx"
-    if path.endswith((".js", ".mjs", ".cjs")):
-        return "javascript"
-    return "python"
+    return _file_language(path, default="python")
 
 
 def _map_markdown_item(item):
@@ -292,6 +286,17 @@ def _xml_coverage(coverage: dict) -> list[str]:
         )
     lines.append("  </coverage>")
     return lines
+
+
+def _markdown_section_order(names: list[str]) -> tuple[list[str], bool]:
+    has_targets = "target_implementations" in names
+    priority = [
+        name
+        for name in ("target_implementations", "implementors", "field_readers")
+        if name in names
+    ]
+    names = priority + [name for name in names if name not in priority]
+    return names, has_targets
 
 
 def _markdown_coverage(coverage: dict) -> str:
@@ -620,16 +625,22 @@ def render_xml_report(result, *, hybrid=False):
     return f"<codegraph_report>\n{_xml_text(json.dumps(result, indent=2))}\n</codegraph_report>"
 
 
-def _file_language(path: str) -> str:
+def _file_language(path: str, default: str = "javascript") -> str:
     if path.endswith(".py"):
         return "python"
     if path.endswith(".java"):
         return "java"
+    if path.endswith(".go"):
+        return "go"
     if path.endswith(".cs"):
         return "csharp"
     if path.endswith((".ts", ".tsx")):
         return "typescript"
-    return "javascript"
+    if path.endswith(".rs"):
+        return "rust"
+    if path.endswith((".js", ".mjs", ".cjs", ".jsx")):
+        return "javascript"
+    return default
 
 
 def _classify_scale(
@@ -941,10 +952,8 @@ def render_markdown_report(result):
                 for name, count in result["omitted"].items()
             )
             omission_blocks.append(result["retrieve_details"])
-        names = list(result["sections"])
-        if "target_implementations" in names:
-            names = ["target_implementations"] + [name for name in names if name != "target_implementations"]
-        else:
+        names, has_targets = _markdown_section_order(list(result["sections"]))
+        if not has_targets:
             blocks.extend(omission_blocks)
         for name in names:
             items = result["sections"][name]

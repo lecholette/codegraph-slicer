@@ -39,6 +39,14 @@ def _bundled_wheel_parser(grammar: str):
             import tree_sitter_javascript
 
             return Parser(Language(tree_sitter_javascript.language()))
+        if grammar == "go":
+            import tree_sitter_go
+
+            return Parser(Language(tree_sitter_go.language()))
+        if grammar == "rust":
+            import tree_sitter_rust
+
+            return Parser(Language(tree_sitter_rust.language()))
         if grammar in {"c_sharp", "csharp"}:
             import tree_sitter_c_sharp
 

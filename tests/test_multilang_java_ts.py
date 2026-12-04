@@ -1516,4 +1516,346 @@ def test_batched_parallel_sync_skips_swagger_ui_and_indexes_over_threshold(tmp_p
         assert res2["cached_files"] == 70
 
 
+def _impact_caller_ids(result):
+    callers = result["callers"]
+    if isinstance(callers, dict):
+        idx = callers["columns"].index("symbol")
+        return {row[idx] for row in callers["rows"]}
+    return {row["symbol"] for row in callers}
 
+
+def test_java_slice_lists_interface_implementors(tmp_path):
+    root = tmp_path / "java_impl"
+    _write(
+        root,
+        {
+            "src/main/java/com/acme/spi/Strategy.java": """package com.acme.spi;
+
+public interface Strategy {
+    void run();
+}
+""",
+            "src/main/java/com/acme/spi/AlphaStrategy.java": """package com.acme.spi;
+
+public class AlphaStrategy implements Strategy {
+    @Override
+    public void run() {
+    }
+}
+""",
+            "src/main/java/com/acme/spi/BetaStrategy.java": """package com.acme.spi;
+
+public class BetaStrategy implements Strategy {
+    @Override
+    public void run() {
+    }
+}
+""",
+        },
+    )
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        result = slice_context(store, ["com.acme.spi.Strategy:Strategy"], max_tokens=4000)
+
+    assert "implementors" in result["sections"]
+    entries = result["sections"]["implementors"]
+    assert [entry["symbol"] for entry in entries] == [
+        "com.acme.spi.AlphaStrategy:AlphaStrategy",
+        "com.acme.spi.BetaStrategy:BetaStrategy",
+    ]
+    for entry in entries:
+        header, _, body = entry["text"].partition("\n")
+        assert header.startswith("src/main/java/com/acme/spi/")
+        assert header.rsplit(":", 1)[1].replace("-", "").isdigit()
+        assert "implements Strategy" in body
+
+
+def test_typescript_slice_lists_interface_implementors(tmp_path):
+    root = tmp_path / "ts_impl"
+    _write(
+        root,
+        {
+            "src/spi/strategy.ts": """export interface Strategy {
+  run(): void;
+}
+""",
+            "src/spi/alpha_strategy.ts": """import { Strategy } from './strategy';
+
+export class AlphaStrategy implements Strategy {
+  run(): void {
+  }
+}
+""",
+            "src/spi/beta_strategy.ts": """import { Strategy } from './strategy';
+
+export class BetaStrategy implements Strategy {
+  run(): void {
+  }
+}
+""",
+        },
+    )
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        result = slice_context(store, ["spi.strategy:Strategy"], max_tokens=4000)
+
+    assert "implementors" in result["sections"]
+    entries = result["sections"]["implementors"]
+    assert [entry["symbol"] for entry in entries] == [
+        "spi.alpha_strategy:AlphaStrategy",
+        "spi.beta_strategy:BetaStrategy",
+    ]
+    for entry in entries:
+        header, _, body = entry["text"].partition("\n")
+        assert header.startswith("src/spi/")
+        assert "implements Strategy" in body
+
+
+def test_java_constructor_call_edges_extend_impact(tmp_path):
+    root = tmp_path / "java_ctor"
+    _write(
+        root,
+        {
+            "src/main/java/pkg/Registry.java": """package pkg;
+
+public class Registry {
+    public Registry() {
+        this.register();
+    }
+
+    public void register() {
+    }
+}
+""",
+            "src/main/java/pkg/Boot.java": """package pkg;
+
+public class Boot {
+    public void start() {
+        Registry reg = new Registry();
+    }
+}
+""",
+        },
+    )
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        calls = {
+            (row["source_id"], row["target_id"])
+            for row in store.rows("SELECT source_id,target_id FROM edges WHERE kind='CALLS'")
+        }
+        result = query_call_impact(store, "pkg.Registry:Registry.register", max_depth=2)
+
+    assert ("pkg.Boot:Boot.start", "pkg.Registry:Registry") in calls
+    assert ("pkg.Boot:Boot.start", "pkg.Registry:Registry.Registry") in calls
+    caller_ids = _impact_caller_ids(result)
+    assert "pkg.Registry:Registry.Registry" in caller_ids
+    assert "pkg.Boot:Boot.start" in caller_ids
+
+
+def test_typescript_constructor_call_edges_extend_impact(tmp_path):
+    root = tmp_path / "ts_ctor"
+    _write(
+        root,
+        {
+            "src/registry.ts": """export class B {
+  register(): void {
+  }
+
+  constructor() {
+    this.register();
+  }
+}
+""",
+            "src/boot.ts": """import { B } from './registry';
+
+export function start(): void {
+  const b = new B();
+}
+""",
+        },
+    )
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        calls = {
+            (row["source_id"], row["target_id"])
+            for row in store.rows("SELECT source_id,target_id FROM edges WHERE kind='CALLS'")
+        }
+        result = query_call_impact(store, "registry:B.register", max_depth=2)
+
+    assert ("boot:start", "registry:B") in calls
+    assert ("boot:start", "registry:B.constructor") in calls
+    caller_ids = _impact_caller_ids(result)
+    assert "registry:B.constructor" in caller_ids
+    assert "boot:start" in caller_ids
+
+
+
+
+
+def test_java_field_reads_indexed_and_sliced(tmp_path):
+    root = tmp_path / "java_reads"
+    _write(
+        root,
+        {
+            "src/main/java/pkg/Widget.java": """package pkg;
+
+public class Widget {
+    private int total;
+
+    public int readViaThis() {
+        return this.total;
+    }
+
+    public int readBare() {
+        return total + 1;
+    }
+
+    public void reset(int value) {
+        this.total = value;
+    }
+}
+""",
+        },
+    )
+    field_sid = "pkg.Widget:Widget.total"
+    readers = {
+        ("pkg.Widget:Widget.readViaThis", field_sid),
+        ("pkg.Widget:Widget.readBare", field_sid),
+    }
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        field_kinds = {
+            row["symbol_id"]: row["kind"]
+            for row in store.rows("SELECT symbol_id, kind FROM symbols WHERE kind='field'")
+        }
+        read_edges = {
+            (row["source_id"], row["target_id"])
+            for row in store.rows("SELECT source_id, target_id FROM edges WHERE kind='READS'")
+        }
+        field_slice = slice_context(store, [field_sid], max_tokens=4000)
+        class_slice = slice_context(store, ["pkg.Widget:Widget"], max_tokens=4000)
+
+    assert field_kinds == {field_sid: "field"}
+    assert read_edges == readers
+    field_text = field_slice["sections"]["field_readers"][0]["text"]
+    assert "Widget.readViaThis" in field_text
+    assert "Widget.readBare" in field_text
+    assert "Widget.reset" not in field_text
+    class_text = class_slice["sections"]["field_readers"][0]["text"]
+    assert class_text == field_text
+
+
+def test_typescript_field_reads_indexed_and_sliced(tmp_path):
+    root = tmp_path / "ts_reads"
+    _write(
+        root,
+        {
+            "src/widget.ts": """export class Widget {
+  private total: number = 0;
+
+  readViaThis(): number {
+    return this.total;
+  }
+
+  readThroughLocal(): number {
+    const other = new Widget();
+    return other.total;
+  }
+
+  reset(value: number): void {
+    this.total = value;
+  }
+}
+""",
+        },
+    )
+    field_sid = "widget:Widget.total"
+    readers = {
+        ("widget:Widget.readViaThis", field_sid),
+        ("widget:Widget.readThroughLocal", field_sid),
+    }
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        field_kinds = {
+            row["symbol_id"]: row["kind"]
+            for row in store.rows("SELECT symbol_id, kind FROM symbols WHERE kind='field'")
+        }
+        read_edges = {
+            (row["source_id"], row["target_id"])
+            for row in store.rows("SELECT source_id, target_id FROM edges WHERE kind='READS'")
+        }
+        field_slice = slice_context(store, [field_sid], max_tokens=4000)
+        class_slice = slice_context(store, ["widget:Widget"], max_tokens=4000)
+
+    assert field_kinds == {field_sid: "field"}
+    assert read_edges == readers
+    field_text = field_slice["sections"]["field_readers"][0]["text"]
+    assert "Widget.readViaThis" in field_text
+    assert "Widget.readThroughLocal" in field_text
+    assert "Widget.reset" not in field_text
+    class_text = class_slice["sections"]["field_readers"][0]["text"]
+    assert class_text == field_text
+
+
+def test_java_class_slice_keeps_all_field_reader_ids_at_tight_budget(tmp_path):
+    root = tmp_path / "wide_readers"
+    fields = "\n".join(f"    private int field{i};" for i in range(10))
+    methods = "\n\n".join(
+        (
+            f"    public int reader{i}_0() {{\n"
+            f"        if (field{i} > 0) {{\n"
+            f"            return field{i};\n"
+            f"        }}\n"
+            f"        return field{i} + 1;\n"
+            f"    }}"
+            if j == 0
+            else f"    public int reader{i}_{j}() {{ return field{i}; }}"
+        )
+        for i in range(10)
+        for j in range(3)
+    )
+    _write(
+        root,
+        {
+            "src/main/java/pkg/Wide.java": (
+                f"package pkg;\n\npublic class Wide {{\n{fields}\n\n{methods}\n}}\n"
+            )
+        },
+    )
+    expected = {
+        f"pkg.Wide:Wide.reader{i}_{j}" for i in range(10) for j in range(3)
+    }
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        result = slice_context(store, ["pkg.Wide:Wide"], max_tokens=1000)
+
+    from codegraph_slicer.cli import render_markdown_report, render_xml_report
+
+    assert result["tokens"] <= 1000
+    assert result.get("omitted", {}).get("field_readers", 0) == 0
+
+    texts = [entry["text"] for entry in result["sections"]["field_readers"]]
+    listed = {
+        line.strip()[3:].split(" (", 1)[0]
+        for text in texts
+        for line in text.splitlines()
+        if line.strip().startswith("<- ")
+    }
+    assert listed == expected
+    # Compacted form carries reader ids and dedupes repeated reads; it drops
+    # source locations, signatures, and the field's own declaration lines.
+    first = result["sections"]["field_readers"][0]["text"]
+    assert first.splitlines() == [
+        "<- pkg.Wide:Wide.reader0_0 (x3)",
+        "<- pkg.Wide:Wide.reader0_1",
+        "<- pkg.Wide:Wide.reader0_2",
+    ]
+    assert "src/main/java" not in "\n".join(texts)
+    assert "public int reader" not in "\n".join(texts)
+
+    for rendered in (
+        render_markdown_report(result),
+        render_xml_report(result),
+        json.dumps(result),
+    ):
+        assert all(reader in rendered for reader in expected)

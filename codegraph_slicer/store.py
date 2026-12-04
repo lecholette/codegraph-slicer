@@ -68,12 +68,25 @@ def _worker_init() -> None:
         pass
 
 
+def _extract_path(path, raw, packages, source_root, path_aliases, root, go_module="", cargo_crates=None):
+    if path.endswith(".rs"):
+        from .rust_extractor import extract_rust_file
+
+        return extract_rust_file(path, raw, source_root, root, cargo_crates)
+    args = (path, raw, packages, source_root)
+    if path_aliases is not None:
+        args = (*args, path_aliases)
+    if path.endswith(".go"):
+        return extract_file(*args, go_module=go_module)
+    return extract_file(*args)
+
+
 def _extract_worker(task):
-    path, raw, packages, source_root, path_aliases = task
+    path, raw, packages, source_root, path_aliases, root, go_module, cargo_crates = task
     try:
-        if path_aliases is not None:
-            return path, extract_file(path, raw, packages, source_root, path_aliases), None
-        return path, extract_file(path, raw, packages, source_root), None
+        return path, _extract_path(
+            path, raw, packages, source_root, path_aliases, root, go_module, cargo_crates
+        ), None
     except CodeGraphParseError as exc:
         return path, None, str(exc)
 
@@ -135,18 +148,36 @@ def _lang_group(path: str) -> str:
         return "java"
     if path.endswith(".cs"):
         return "cs"
+    if path.endswith(".go"):
+        return "go"
     if path.endswith(TS_JS_EXTENSIONS):
         return "ts"
+    if path.endswith(".rs"):
+        return "rust"
     return ""
 
 
-def _raw_stem_module(path: str, source_root: str) -> str:
+def _raw_stem_module(
+    path: str,
+    source_root: str,
+    root: str = "",
+    go_module: str = "",
+    cargo_crates: dict[str, str] | None = None,
+) -> str:
     if path.endswith(".py"):
         return module_name(path, source_root)
     if path.endswith(TS_JS_EXTENSIONS):
         from .ts_extractor import ts_module_name
 
         return ts_module_name(path, source_root)
+    if path.endswith(".go"):
+        from .go_extractor import go_module_name
+
+        return go_module_name(path, go_module)
+    if path.endswith(".rs"):
+        from .rust_extractor import rust_module_name
+
+        return rust_module_name(path, source_root, root, cargo_crates)
     p = PurePosixPath(path).with_suffix("").as_posix()
     for pfx in ("src/main/java/", "src/test/java/", "src/", "app/", "java/"):
         if p.startswith(pfx):
@@ -155,14 +186,141 @@ def _raw_stem_module(path: str, source_root: str) -> str:
     return p.replace("/", ".")
 
 
-def _is_disambiguated_module(path: str, module: str, source_root: str) -> bool:
+def _rust_cfg_test_files(files, get_raw) -> set[str]:
+    """Rust files included only via `#[cfg(test)] mod name;` declarations."""
+    from .rust_extractor import cfg_test_module_files
+
+    declared: set[str] = set()
+    for path in files:
+        if path.endswith(".rs"):
+            declared |= cfg_test_module_files(path, get_raw(path))
+    return declared & set(files)
+
+
+def _sync_test_files(db, files, get_raw, changed, deleted, skipped) -> set[str]:
+    """Recompute test-file classification, reusing the prior set when nothing changed."""
+    if changed or deleted:
+        return _rust_cfg_test_files(files, get_raw) - set(skipped)
+    row = db.execute("SELECT value FROM metadata WHERE key='test_files'").fetchone()
+    try:
+        return set(json.loads(row[0])) if row else set()
+    except (TypeError, ValueError):
+        return set()
+
+
+def _parse_go_module(raw: bytes) -> str:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("module "):
+            return stripped[len("module ") :].strip().strip('"').split()[0]
+    return ""
+
+
+def _cargo_crate_map(manifests: dict[str, bytes]) -> dict[str, str]:
+    """Root-relative crate directory -> crate name, from snapshot Cargo.toml text."""
+    from .rust_extractor import crate_name_from_cargo
+
+    crates = {}
+    for directory, source in manifests.items():
+        name = crate_name_from_cargo(source)
+        if name:
+            crates[directory] = name
+    return crates
+
+
+def _cargo_digest(manifests: dict[str, bytes]) -> bytes:
+    digest = hashlib.sha256()
+    for directory in sorted(manifests):
+        digest.update(directory.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(manifests[directory])
+        digest.update(b"\0")
+    return digest.digest()
+
+
+def _note_cargo_manifest(
+    directory: Path, root: Path, manifests: dict[str, bytes]
+) -> None:
+    path = directory / "Cargo.toml"
+    if path.is_symlink():
+        return
+    try:
+        source = path.read_bytes()
+    except OSError:
+        return
+    rel = PurePosixPath(directory.relative_to(root).as_posix())
+    manifests[_posix_dir_name(rel)] = source
+
+
+def _visible_child_dirs(dirnames: list[str], include_hidden: bool) -> list[str]:
+    return [
+        d
+        for d in dirnames
+        if d not in _SKIP_DIRS and (include_hidden or not d.startswith("."))
+    ]
+
+
+def _note_ancestor_cargo_manifests(
+    start: Path, root: Path, manifests: dict[str, bytes]
+) -> None:
+    """Note every Cargo.toml from ``start`` up to (and including) ``root``."""
+    for ancestor in (start, *start.parents):
+        if ancestor == root or root in ancestor.parents:
+            _note_cargo_manifest(ancestor, root, manifests)
+
+
+def _note_subtree_cargo_manifests(
+    base: Path, root: Path, include_hidden: bool, manifests: dict[str, bytes]
+) -> None:
+    """Note every Cargo.toml under ``base``."""
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        dirnames[:] = _visible_child_dirs(dirnames, include_hidden)
+        if "Cargo.toml" in filenames:
+            _note_cargo_manifest(Path(dirpath), root, manifests)
+
+
+def _read_workspace_cargo_manifests(
+    root: Path, scopes: tuple[str, ...], include_hidden: bool
+) -> dict[str, bytes]:
+    """Every Cargo.toml under the workspace, keyed by root-relative directory."""
+    manifests: dict[str, bytes] = {}
+    for base in [root / s for s in scopes] if scopes else [root]:
+        start = base if base.is_dir() else base.parent
+        _note_ancestor_cargo_manifests(start, root, manifests)
+        if base.is_dir():
+            _note_subtree_cargo_manifests(base, root, include_hidden, manifests)
+    return manifests
+
+
+def _read_go_module(root: Path) -> str:
+    path = root / "go.mod"
+    if not path.is_file() or path.is_symlink():
+        return ""
+    try:
+        return _parse_go_module(path.read_bytes())
+    except OSError:
+        return ""
+def _is_disambiguated_module(
+    path: str,
+    module: str,
+    source_root: str,
+    root: str = "",
+    go_module: str = "",
+    cargo_crates: dict[str, str] | None = None,
+) -> bool:
     """True when ``module`` was renamed by ``_disambiguate_analysis``.
 
     Java packages and C# namespaces give modules like ``Acme.Core.A`` that differ
     from the path-derived stem but still end in the file stem. A disambiguation
     rename always appends a ``_suffix``, so the module no longer ends in the stem.
     """
-    if module == _raw_stem_module(path, source_root):
+    if module == _raw_stem_module(
+        path, source_root, root, go_module, cargo_crates
+    ):
         return False
     stem = PurePosixPath(path).stem
     return not (module == stem or module.endswith("." + stem))
@@ -411,6 +569,52 @@ def _dedupe_analysis_symbols(analysis: FileAnalysis) -> FileAnalysis:
     )
 
 
+def _go_unique_symbols(db, analysis: FileAnalysis) -> tuple:
+    """Suffix cross-file duplicate ids (e.g. package-level `init`) with `#n`."""
+    used = {
+        row[0]
+        for row in db.execute(
+            "SELECT symbol_id FROM symbols WHERE module=?", (analysis.module,)
+        )
+    }
+    out: list[Symbol] = []
+    for symbol in analysis.symbols:
+        sid = symbol.symbol_id
+        if sid in used and symbol.kind == "module":
+            continue
+        if sid in used:
+            n = 2
+            while f"{sid}#{n}" in used:
+                n += 1
+            sid = f"{sid}#{n}"
+            symbol = Symbol(
+                sid, symbol.kind, symbol.signature, symbol.body,
+                symbol.start, symbol.end, symbol.cx,
+            )
+        used.add(sid)
+        out.append(symbol)
+    return tuple(out)
+
+
+def _prepare_analysis(raw_analysis: FileAnalysis, taken_modules: set[str], db):
+    """Deduplicate symbols and, for Go, allow one shared module symbol per package."""
+    if not raw_analysis.path.endswith(".go"):
+        return (
+            _dedupe_analysis_symbols(
+                _disambiguate_analysis(raw_analysis, taken_modules)
+            ),
+            None,
+        )
+    # Every .go file in a package deliberately shares one module id.
+    analysis = _dedupe_analysis_symbols(raw_analysis)
+    taken_modules.add(analysis.module)
+    return analysis, _go_unique_symbols(db, analysis)
+
+
+def _symbols_for_insert(analysis: FileAnalysis, go_symbols):
+    return analysis.symbols if go_symbols is None else go_symbols
+
+
 def _normalize_scopes(scope: tuple[str, ...] | list[str] | None) -> tuple[str, ...]:
     if not scope:
         return ()
@@ -508,6 +712,86 @@ def _posix_dir_name(d: PurePosixPath) -> str:
     return "" if d == PurePosixPath(".") else d.as_posix()
 
 
+def _git_tree_entry(
+    entry: bytes, skip_unparseable: bool
+) -> tuple[str, str, str] | None:
+    """Parsed ``(name, source_kind, oid_text)`` for one ls-tree entry.
+
+    Returns None for entries that are not source blobs of interest.
+    """
+    if not entry:
+        return None
+    meta, raw_path = entry.split(b"\t", 1)
+    mode, typ, oid = meta.split()
+    if not raw_path.endswith(_RAW_SOURCE_EXTS) or raw_path.endswith(
+        _RAW_EXCLUDED_EXTS
+    ):
+        return None
+    source_kind = _git_source_kind(mode, typ, skip_unparseable)
+    if source_kind is None:
+        raise CodeGraphError(f"non-regular Python source refused: {raw_path!r}")
+    try:
+        name = valid_path(raw_path.decode("utf8"))
+    except UnicodeError as exc:
+        raise CodeGraphError(f"non-UTF8 Python path: {raw_path!r}") from exc
+    return name, source_kind, oid.decode("ascii")
+
+
+def _git_tree_sources(
+    ls_tree: bytes,
+    include_hidden: bool,
+    scopes: tuple[str, ...],
+    skip_unparseable: bool,
+) -> tuple[dict[str, tuple[str, str]], dict[str, str]]:
+    """Source blobs of a ``git ls-tree -r -z`` listing, with refused symlinks."""
+    files: dict[str, tuple[str, str]] = {}
+    skipped: dict[str, str] = {}
+    for entry in ls_tree.split(b"\0"):
+        parsed = _git_tree_entry(entry, skip_unparseable)
+        if parsed is None:
+            continue
+        name, source_kind, oid_text = parsed
+        if _should_skip_rel_path(
+            PurePosixPath(name).parts, include_hidden
+        ) or not _in_scopes(name, scopes):
+            continue
+        if source_kind == "symlink":
+            skipped[name] = _SKIPPED_SYMLINK_IDENTITY
+            _warn_skipped_symlink(name)
+            continue
+        files[name] = ("git:" + oid_text, oid_text)
+    return files, skipped
+
+
+def _git_tree_config_blobs(
+    ls_tree: bytes, include_hidden: bool
+) -> tuple[str | None, str | None, str | None, dict[str, str]]:
+    """Blob oids of tsconfig.json, jsconfig.json, root go.mod and every Cargo.toml."""
+    found: dict[str, str] = {}
+    cargo: dict[str, str] = {}
+    for entry in ls_tree.split(b"\0"):
+        if not entry:
+            continue
+        meta, raw_path = entry.split(b"\t", 1)
+        _, typ, oid = meta.split()
+        if typ != b"blob":
+            continue
+        path_text = raw_path.decode("utf8", "replace")
+        oid_text = oid.decode("ascii")
+        if path_text in {"tsconfig.json", "jsconfig.json", "go.mod"}:
+            found[path_text] = oid_text
+        elif path_text == "Cargo.toml" or path_text.endswith("/Cargo.toml"):
+            rel = PurePosixPath(path_text)
+            if not _should_skip_rel_path(rel.parts, include_hidden):
+                cargo[_posix_dir_name(rel.parent)] = oid_text
+    return (
+        found.get("tsconfig.json"),
+        found.get("jsconfig.json"),
+        found.get("go.mod"),
+        cargo,
+    )
+
+
 def _assert_projects_fresh(metadata: dict[str, str], csproj_dirs: list[str]) -> None:
     """A .csproj added, moved or removed rescopes C# `global using` directives."""
     if "csproj_dirs" in metadata and json.loads(metadata["csproj_dirs"]) != csproj_dirs:
@@ -561,6 +845,73 @@ def git_env() -> dict[str, str]:
         GIT_CONFIG_GLOBAL=os.devnull,
     )
     return env
+
+
+def _constructor_call_edges(
+    kind: str,
+    source_file: str,
+    source_id: str,
+    target: str,
+    line: int,
+    symbols: dict[str, str],
+) -> list[tuple[str, str, str, str, int]]:
+    if kind != "CALLS" or symbols.get(target) != "class":
+        return []
+    short = target.rpartition(":")[2].rpartition(".")[2] or target.rpartition(":")[2]
+    for ctor_id in (f"{target}.{short}", f"{target}.constructor"):
+        if ctor_id in symbols:
+            return [(source_file, source_id, ctor_id, kind, line)]
+    return []
+
+
+def _field_member_target(raw_target: str, symbols: dict[str, str]) -> str | None:
+    """Map a dotted cross-file field reference ('pkg.Cls.Cls.f') to its 'module:Qual.f' field symbol."""
+    parts = raw_target.split(".")
+    for i in range(len(parts) - 1, 0, -1):
+        cand = ".".join(parts[:i]) + ":" + ".".join(parts[i:])
+        if symbols.get(cand) == "field":
+            return cand
+    return None
+
+
+_DEFERRED_READ_PREFIXES = ("__fieldof__", "__elemof__")
+
+
+def _deferred_read_target(
+    raw_target: str, resolve, field_types: dict[tuple[str, str], list[str]], symbols
+) -> str | None:
+    """Resolve an extractor-deferred READS path through cross-file FIELD_TYPE facts.
+
+    `__fieldof__<owner>~f1~f2` reads field f2 of the type of f1 on <owner>;
+    `__elemof__<owner>~f1~f2` starts from the element type of array field f1.
+    """
+    prefix = next((p for p in _DEFERRED_READ_PREFIXES if raw_target.startswith(p)), None)
+    if prefix is None:
+        return None
+    owner, sep, rest = raw_target[len(prefix) :].partition("~")
+    chain = [part for part in rest.split("~") if part]
+    cls_sid = resolve(owner) if sep else None
+    if not cls_sid or not chain:
+        return None
+    if prefix == "__elemof__":
+        fname, *chain = chain
+        candidates = field_types.get((cls_sid, fname), ())
+        if not candidates:
+            return None
+        cls_sid = candidates[0]
+    for fname in chain[:-1]:
+        candidates = field_types.get((cls_sid, fname), ())
+        if not candidates:
+            return None
+        cls_sid = candidates[0]
+    target = f"{cls_sid}.{chain[-1]}"
+    return target if target in symbols else _field_member_target(target, symbols)
+
+
+def _resolve_read_target(raw_target, resolve, field_types, symbols) -> str | None:
+    return _deferred_read_target(raw_target, resolve, field_types, symbols) or (
+        _field_member_target(raw_target, symbols)
+    )
 
 
 def _arity_ok(req: tuple[int, int | None], cand: tuple[int, int | None]) -> bool:
@@ -699,6 +1050,22 @@ class GraphStore:
     def close(self):
         self.db.close()
 
+    def test_paths(self) -> set[str]:
+        """Files classified as test code at sync time (e.g. Rust cfg(test) modules)."""
+        if getattr(self, "_test_paths", None) is None:
+            row = self.db.execute(
+                "SELECT value FROM metadata WHERE key='test_files'"
+            ).fetchone()
+            try:
+                self._test_paths = set(json.loads(row[0])) if row else set()
+            except (TypeError, ValueError):
+                self._test_paths = set()
+        return self._test_paths
+
+    def is_test_file(self, path: str) -> bool:
+        clean = str(path).replace("\\", "/")
+        return is_test_path(clean) or clean in self.test_paths()
+
     @contextlib.contextmanager
     def read_snapshot(self):
         if self.db.in_transaction:
@@ -753,6 +1120,10 @@ class GraphStore:
             include_hidden=include_hidden,
             skip_unparseable=skip_unparseable,
             scopes=scopes,
+            go_module=_read_go_module(root),
+            cargo_manifests=_read_workspace_cargo_manifests(
+                root, scopes, include_hidden
+            ),
             preskipped=skipped_symlinks,
             csproj_dirs=_project_dir_names(root, projects),
         )
@@ -792,40 +1163,22 @@ class GraphStore:
 
         scopes = _normalize_scopes(scope)
         rev = git("rev-parse", "--verify", revision + "^{commit}").decode().strip()
-        files = {}
-        skipped_symlinks = {}
-        tsconfig_oid = None
-        jsconfig_oid = None
         ls_tree = git("ls-tree", "-r", "-z", rev)
-        for entry in ls_tree.split(b"\0"):
-            if not entry:
-                continue
-            meta, raw_path = entry.split(b"\t", 1)
-            mode, typ, oid = meta.split()
-            if raw_path == b"tsconfig.json" and typ == b"blob":
-                tsconfig_oid = oid.decode("ascii")
-                continue
-            if raw_path == b"jsconfig.json" and typ == b"blob":
-                jsconfig_oid = oid.decode("ascii")
-                continue
-            if not raw_path.endswith(_RAW_SOURCE_EXTS) or raw_path.endswith(_RAW_EXCLUDED_EXTS):
-                continue
-            source_kind = _git_source_kind(mode, typ, skip_unparseable)
-            if source_kind is None:
-                raise CodeGraphError(f"non-regular Python source refused: {raw_path!r}")
-            try:
-                name = valid_path(raw_path.decode("utf8"))
-            except UnicodeError as exc:
-                raise CodeGraphError(f"non-UTF8 Python path: {raw_path!r}") from exc
-            if _should_skip_rel_path(PurePosixPath(name).parts, include_hidden) or not _in_scopes(name, scopes):
-                continue
-            if source_kind == "symlink":
-                skipped_symlinks[name] = _SKIPPED_SYMLINK_IDENTITY
-                _warn_skipped_symlink(name)
-                continue
-            files[name] = ("git:" + oid.decode("ascii"), oid.decode("ascii"))
+        files, skipped_symlinks = _git_tree_sources(
+            ls_tree, include_hidden, scopes, skip_unparseable
+        )
+        tsconfig_oid, jsconfig_oid, go_mod_oid, cargo_oids = (
+            _git_tree_config_blobs(ls_tree, include_hidden)
+        )
         cfg_oid = tsconfig_oid or jsconfig_oid
         tsconfig_bytes = git("cat-file", "blob", cfg_oid) if cfg_oid else b""
+        go_module = ""
+        if go_mod_oid:
+            go_module = _parse_go_module(git("cat-file", "blob", go_mod_oid))
+        cargo_manifests = {
+            directory: git("cat-file", "blob", oid)
+            for directory, oid in cargo_oids.items()
+        }
         return self._sync(
             files,
             loader=lambda oid: git("cat-file", "blob", oid),
@@ -836,6 +1189,8 @@ class GraphStore:
             include_hidden=include_hidden,
             skip_unparseable=skip_unparseable,
             scopes=scopes,
+            go_module=go_module,
+            cargo_manifests=cargo_manifests,
             preskipped=skipped_symlinks,
             csproj_dirs=_git_tree_csproj_dirs(ls_tree, include_hidden),
         )
@@ -852,6 +1207,8 @@ class GraphStore:
         include_hidden=False,
         skip_unparseable=False,
         scopes=(),
+        go_module="",
+        cargo_manifests=(),
         preskipped=None,
         csproj_dirs=(),
     ):
@@ -863,6 +1220,8 @@ class GraphStore:
             "java_extractor.py",
             "csharp_extractor.py",
             "ts_extractor.py",
+            "go_extractor.py",
+            "rust_extractor.py",
             "store.py",
         ):
             source_path = Path(__file__).with_name(source_name)
@@ -876,6 +1235,8 @@ class GraphStore:
             "tree-sitter-c-sharp",
             "tree-sitter-typescript",
             "tree-sitter-javascript",
+            "tree-sitter-go",
+            "tree-sitter-rust",
             "tree-sitter-language-pack",
         ):
             try:
@@ -906,6 +1267,7 @@ class GraphStore:
                 raw_cache[p] = data
             return raw_cache[p]
 
+
         self.db.execute("BEGIN IMMEDIATE")
         with self.db:
             old_rows = list(self.db.execute("SELECT path,blob_sha,module FROM files"))
@@ -927,6 +1289,10 @@ class GraphStore:
             digest = base_digest.copy()
             # A layout change renames modules, so every file is re-extracted.
             digest.update(f"\0{source_root}\0{','.join(sorted(packages))}".encode())
+            digest.update(f"\0go:{go_module}".encode())
+            cargo_crates = _cargo_crate_map(cargo_manifests)
+            digest.update(b"\0cargo:")
+            digest.update(_cargo_digest(cargo_manifests))
             if tsconfig_bytes:
                 digest.update(b"\0")
                 digest.update(tsconfig_bytes)
@@ -944,13 +1310,24 @@ class GraphStore:
             if changed_set or deleted:
                 stem_groups: dict[str, set[str]] = defaultdict(set)
                 for p in (set(files) - set(skipped)) | set(old):
-                    stem_groups[_raw_stem_module(p, source_root)].add(p)
+                    stem_groups[
+                        _raw_stem_module(
+                            p, source_root, snapshot_root, go_module, cargo_crates
+                        )
+                    ].add(p)
                 affected_stems = {
-                    _raw_stem_module(p, source_root) for p in (changed_set | deleted)
+                    _raw_stem_module(
+                        p, source_root, snapshot_root, go_module, cargo_crates
+                    )
+                    for p in (changed_set | deleted)
                 }
                 for p, mod in old_modules.items():
-                    if _is_disambiguated_module(p, mod, source_root):
-                        raw_m = _raw_stem_module(p, source_root)
+                    if _is_disambiguated_module(
+                        p, mod, source_root, snapshot_root, go_module, cargo_crates
+                    ):
+                        raw_m = _raw_stem_module(
+                            p, source_root, snapshot_root, go_module, cargo_crates
+                        )
                         affected_stems.add(raw_m)
                         affected_stems.add(mod)
                 for stem in affected_stems:
@@ -958,6 +1335,9 @@ class GraphStore:
                         if p in files and p not in skipped:
                             changed_set.add(p)
             changed = sorted(changed_set)
+            self._test_paths = _sync_test_files(
+                self.db, files, get_raw, changed, deleted, skipped
+            )
             for path in sorted(deleted | set(changed)):
                 self.db.execute("DELETE FROM files WHERE path=?", (path,))
             # Modules still owned by files this sync does not re-extract.
@@ -968,12 +1348,15 @@ class GraphStore:
 
             def _insert_analysis(raw_analysis: FileAnalysis) -> None:
                 nonlocal parsed_count
-                if raw_analysis.module in held:
+                # Go files of one package share a module id by design; deferring
+                # them would only re-extract a sibling (same ids, extra work).
+                if raw_analysis.module in held and not raw_analysis.path.endswith(".go"):
                     deferred.append(raw_analysis)
                     return
-                analysis = _dedupe_analysis_symbols(
-                    _disambiguate_analysis(raw_analysis, taken_modules)
+                analysis, go_symbols = _prepare_analysis(
+                    raw_analysis, taken_modules, self.db
                 )
+                symbols_to_insert = _symbols_for_insert(analysis, go_symbols)
                 self.db.execute(
                     "INSERT INTO files VALUES(?,?,?,?,?)",
                     (
@@ -1000,7 +1383,7 @@ class GraphStore:
                             symbol.cx,
                             len(symbol.body) // 4 + 1,
                         )
-                        for symbol in analysis.symbols
+                        for symbol in symbols_to_insert
                     ],
                 )
                 self.db.executemany(
@@ -1023,7 +1406,18 @@ class GraphStore:
                         for path in batch_paths:
                             raw = get_raw(path)
                             raw_cache.pop(path, None)
-                            tasks.append((path, raw, packages, source_root, path_aliases))
+                            tasks.append(
+                                (
+                                    path,
+                                    raw,
+                                    packages,
+                                    source_root,
+                                    path_aliases,
+                                    snapshot_root,
+                                    go_module,
+                                    cargo_crates,
+                                )
+                            )
                         for path, raw_analysis, err in pool.map(
                             _extract_worker, tasks, chunksize=16
                         ):
@@ -1041,12 +1435,15 @@ class GraphStore:
                     try:
                         raw = get_raw(path)
                         raw_cache.pop(path, None)
-                        raw_analysis = extract_file(
+                        raw_analysis = _extract_path(
                             path,
                             raw,
                             packages,
                             source_root,
-                            *( [path_aliases] if path_aliases else [] ),
+                            path_aliases,
+                            snapshot_root,
+                            go_module,
+                            cargo_crates,
                         )
                     except CodeGraphParseError as exc:
                         if not skip_unparseable:
@@ -1061,7 +1458,16 @@ class GraphStore:
                 deferred,
                 held,
                 taken_modules,
-                lambda p: extract_file(p, get_raw(p), packages, source_root, path_aliases),
+                lambda p: _extract_path(
+                    p,
+                    get_raw(p),
+                    packages,
+                    source_root,
+                    path_aliases,
+                    snapshot_root,
+                    go_module,
+                    cargo_crates,
+                ),
                 _insert_analysis,
             )
             removed = deleted | (set(old) & set(skipped))
@@ -1069,7 +1475,13 @@ class GraphStore:
                 self.db.execute("DELETE FROM files WHERE path=?", (path,))
             projects_json = json.dumps(list(csproj_dirs))
             if changed or removed or self._metadata_value("csproj_dirs") != projects_json:
-                self._rebind(source_root=source_root, project_dirs=frozenset(csproj_dirs))
+                self._rebind(
+                    source_root=source_root,
+                    root=snapshot_root,
+                    go_module=go_module,
+                    cargo_crates=cargo_crates,
+                    project_dirs=frozenset(csproj_dirs),
+                )
             self.db.execute(
                 "INSERT INTO metadata(key,value) VALUES('engine_sha',?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -1085,6 +1497,7 @@ class GraphStore:
                 ("skip_unparseable", "1" if skip_unparseable else "0"),
                 ("tsconfig_sha", tsconfig_sha),
                 ("skipped_files", json.dumps(skipped, sort_keys=True)),
+                ("test_files", json.dumps(sorted(self._test_paths))),
                 ("scopes", json.dumps(list(scopes))),
                 ("csproj_dirs", projects_json),
             ):
@@ -1217,6 +1630,43 @@ class GraphStore:
             detail = changed[0] if changed else "Python file set"
             raise StaleSnapshotError(f"snapshot is stale: Python source differs at {detail}; run codegraph-slicer sync ROOT --db DB")
 
+    def _add_go_implicit_inherits(self) -> None:
+        from .go_extractor import go_implicit_inherit_edges
+
+        symbols = {
+            row["symbol_id"]: row["kind"]
+            for row in self.db.execute("SELECT symbol_id,kind FROM symbols")
+        }
+        file_by_sid = {
+            row["symbol_id"]: row["file_path"]
+            for row in self.db.execute("SELECT symbol_id,file_path FROM symbols")
+        }
+        interface_ids = {
+            row["source_id"]
+            for row in self.db.execute(
+                "SELECT source_file,source_id FROM raw_edges WHERE kind='ABC_METHOD'"
+            )
+            if row["source_file"].endswith(".go")
+        }
+        if not interface_ids:
+            return
+        interface_bases: dict[str, list[str]] = defaultdict(list)
+        for row in self.db.execute(
+            "SELECT source_id,target_id FROM edges WHERE kind='INHERITS'"
+        ):
+            if row["source_id"] in interface_ids and row["target_id"] in interface_ids:
+                interface_bases[row["source_id"]].append(row["target_id"])
+        found = go_implicit_inherit_edges(
+            symbols, file_by_sid, interface_ids, interface_bases
+        )
+        self.db.executemany(
+            "INSERT OR IGNORE INTO edges VALUES(?,?,?,?,?)",
+            [
+                (file_by_sid[source], source, target, "INHERITS", 0)
+                for source, target in found
+            ],
+        )
+
     def _metadata_value(self, key: str) -> str | None:
         row = self.db.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
         return row[0] if row is not None else None
@@ -1239,7 +1689,14 @@ class GraphStore:
         for analysis in sorted(group, key=lambda a: a.path):
             insert(analysis)
 
-    def _rebind(self, source_root: str = "", project_dirs: frozenset[str] = frozenset()):
+    def _rebind(
+        self,
+        source_root: str = "",
+        root: str = "",
+        go_module: str = "",
+        cargo_crates: dict[str, str] | None = None,
+        project_dirs: frozenset[str] = frozenset(),
+    ):
         symbols = {
             row["symbol_id"]: row["kind"]
             for row in self.db.execute("SELECT symbol_id,kind FROM symbols")
@@ -1250,7 +1707,9 @@ class GraphStore:
         ts_modules = {row["module"] for row in file_rows if file_lang.get(row["path"]) == "ts"}
         lang_mod_map: dict[tuple[str, str], str] = {}
         for row in file_rows:
-            raw_mod = _raw_stem_module(row["path"], source_root)
+            raw_mod = _raw_stem_module(
+                row["path"], source_root, root, go_module, cargo_crates
+            )
             if row["module"] != raw_mod:
                 lang_mod_map[(_lang_group(row["path"]), raw_mod)] = row["module"]
 
@@ -1436,6 +1895,9 @@ class GraphStore:
         )
         self.db.execute("DELETE FROM edges")
         self.db.execute("DELETE FROM diagnostics")
+        field_type_facts = self._load_type_facts(
+            file_lang, _rewrite_lang_target, resolve
+        )[2]
         # C# `[X]` names XAttribute or X: its USES_TYPE rows are one reference.
         attr_alts = self._load_attribute_alternatives()
         alt_members: dict[tuple, dict[str, tuple]] = defaultdict(dict)
@@ -1454,6 +1916,10 @@ class GraphStore:
             if row["kind"] == "USES_TYPE" and alt_key in attr_alts:
                 alt_members[(*alt_key[:3], attr_alts[alt_key])][row["target_id"]] = (row, raw_target, target)
                 continue
+            if target is None and row["kind"] == "READS":
+                target = _resolve_read_target(
+                    raw_target, resolve, field_type_facts, symbols
+                )
             if target is None:
                 unresolved_rows.append((row, raw_target))
             else:
@@ -1466,6 +1932,16 @@ class GraphStore:
                         row["line"],
                     )
                 )
+                resolved_edge_rows.extend(
+                    _constructor_call_edges(
+                        row["kind"],
+                        row["source_file"],
+                        row["source_id"],
+                        target,
+                        row["line"],
+                        symbols,
+                    )
+                )
         _bind_attribute_alternatives(alt_members, resolved_edge_rows, unresolved_rows)
         if resolved_edge_rows:
             self.db.executemany(
@@ -1476,6 +1952,7 @@ class GraphStore:
             symbols, file_lang, _rewrite_lang_target, resolve, unresolved_rows,
             _CsNamespaceScope(wildcard_imports, aliases),
         )
+        self._add_go_implicit_inherits()
         defines_rows = [
             (
                 row["file_path"],
@@ -1526,14 +2003,14 @@ class GraphStore:
     ):
         if edge_buf is not None:
             edge_buf.append((src_file, src_id, tgt, "CALLS", line))
-            if is_test_path(src_file):
+            if self.is_test_file(src_file):
                 edge_buf.append((src_file, src_id, tgt, "TESTS", line))
             return
         self.db.execute(
             "INSERT OR IGNORE INTO edges VALUES(?,?,?,?,?)",
             (src_file, src_id, tgt, "CALLS", line),
         )
-        if is_test_path(src_file):
+        if self.is_test_file(src_file):
             self.db.execute(
                 "INSERT OR IGNORE INTO edges VALUES(?,?,?,?,?)",
                 (src_file, src_id, tgt, "TESTS", line),
