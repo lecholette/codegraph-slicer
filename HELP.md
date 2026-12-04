@@ -241,6 +241,11 @@ effect in lazy mode.
 when you plan to read the target files anyway). `--dedup-session` compacts
 types and callers already emitted by an earlier `slice` call in the same
 session; pass `--dedup-session-id ID` to name the session explicitly.
+When the slice contains ORM models, output carries a `<data_contracts>` block
+(table, filters, columns, relations, PII). Recognized models: JPA entities,
+SQLAlchemy models, EF Core entities (`[Table]`/`[Column]`/`[Key]`), gorm
+structs (`gorm:"column:..."` tags, `TableName()`), and diesel/sqlx structs
+(`#[diesel(table_name = ...)]`, `#[sqlx(...)]`, `derive(FromRow)`).
 `--contracts` (or `CODEGRAPH_CONTRACTS=1`) annotates compressed method and
 callee stubs with deterministic `@requires`, `@raises` (including 1-hop
 `[via callee]` propagation), and `@mutates` clauses across Python, Java,
