@@ -53,6 +53,8 @@ def _hybrid_text(value: object) -> str:
 def _fence_lang(path: str) -> str:
     if path.endswith(".java"):
         return "java"
+    if path.endswith(".go"):
+        return "go"
     if path.endswith(".tsx"):
         return "tsx"
     if path.endswith(".ts"):
@@ -628,14 +630,19 @@ def render_xml_report(result, *, hybrid=False):
     return f"<codegraph_report>\n{_xml_text(json.dumps(result, indent=2))}\n</codegraph_report>"
 
 
+_LANGUAGE_BY_FENCE = {
+    "python": "python",
+    "java": "java",
+    "go": "go",
+    "typescript": "typescript",
+    "tsx": "typescript",
+    "javascript": "javascript",
+    "jsx": "javascript",
+}
+
+
 def _file_language(path: str) -> str:
-    if path.endswith(".py"):
-        return "python"
-    if path.endswith(".java"):
-        return "java"
-    if path.endswith((".ts", ".tsx")):
-        return "typescript"
-    return "javascript"
+    return _LANGUAGE_BY_FENCE[_fence_lang(path)]
 
 
 def _classify_scale(

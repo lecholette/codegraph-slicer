@@ -63,11 +63,15 @@ def _worker_init() -> None:
 
 
 def _extract_worker(task):
-    path, raw, packages, source_root, path_aliases = task
+    path, raw, packages, source_root, path_aliases, go_module = task
     try:
-        if path_aliases is not None:
-            return path, extract_file(path, raw, packages, source_root, path_aliases), None
-        return path, extract_file(path, raw, packages, source_root), None
+        return (
+            path,
+            extract_file(
+                path, raw, packages, source_root, path_aliases, go_module
+            ),
+            None,
+        )
     except CodeGraphParseError as exc:
         return path, None, str(exc)
 
@@ -127,24 +131,52 @@ def _lang_group(path: str) -> str:
         return "py"
     if path.endswith(".java"):
         return "java"
+    if path.endswith(".go"):
+        return "go"
     if path.endswith(TS_JS_EXTENSIONS):
         return "ts"
     return ""
 
 
-def _raw_stem_module(path: str, source_root: str) -> str:
+def _raw_stem_module(path: str, source_root: str, go_module: str = "") -> str:
     if path.endswith(".py"):
         return module_name(path, source_root)
     if path.endswith(TS_JS_EXTENSIONS):
         from .ts_extractor import ts_module_name
 
         return ts_module_name(path, source_root)
+    if path.endswith(".go"):
+        from .go_extractor import go_module_name
+
+        return go_module_name(path, go_module)
     p = PurePosixPath(path).with_suffix("").as_posix()
     for pfx in ("src/main/java/", "src/test/java/", "src/", "app/", "java/"):
         if p.startswith(pfx):
             p = p[len(pfx) :]
             break
     return p.replace("/", ".")
+
+
+def _parse_go_module(raw: bytes) -> str:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("module "):
+            return stripped[len("module ") :].strip().strip('"').split()[0]
+    return ""
+
+
+def _read_go_module(root: Path) -> str:
+    path = root / "go.mod"
+    if not path.is_file() or path.is_symlink():
+        return ""
+    try:
+        return _parse_go_module(path.read_bytes())
+    except OSError:
+        return ""
 
 
 def _disambiguate_analysis(
@@ -239,6 +271,52 @@ def _dedupe_analysis_symbols(analysis: FileAnalysis) -> FileAnalysis:
         tuple(new_symbols),
         analysis.edges,
     )
+
+
+def _go_unique_symbols(db, analysis: FileAnalysis) -> tuple:
+    """Suffix cross-file duplicate ids (e.g. package-level `init`) with `#n`."""
+    used = {
+        row[0]
+        for row in db.execute(
+            "SELECT symbol_id FROM symbols WHERE module=?", (analysis.module,)
+        )
+    }
+    out: list[Symbol] = []
+    for symbol in analysis.symbols:
+        sid = symbol.symbol_id
+        if sid in used and symbol.kind == "module":
+            continue
+        if sid in used:
+            n = 2
+            while f"{sid}#{n}" in used:
+                n += 1
+            sid = f"{sid}#{n}"
+            symbol = Symbol(
+                sid, symbol.kind, symbol.signature, symbol.body,
+                symbol.start, symbol.end, symbol.cx,
+            )
+        used.add(sid)
+        out.append(symbol)
+    return tuple(out)
+
+
+def _prepare_analysis(raw_analysis: FileAnalysis, taken_modules: set[str], db):
+    """Deduplicate symbols and, for Go, allow one shared module symbol per package."""
+    if not raw_analysis.path.endswith(".go"):
+        return (
+            _dedupe_analysis_symbols(
+                _disambiguate_analysis(raw_analysis, taken_modules)
+            ),
+            None,
+        )
+    # Every .go file in a package deliberately shares one module id.
+    analysis = _dedupe_analysis_symbols(raw_analysis)
+    taken_modules.add(analysis.module)
+    return analysis, _go_unique_symbols(db, analysis)
+
+
+def _symbols_for_insert(analysis: FileAnalysis, go_symbols):
+    return analysis.symbols if go_symbols is None else go_symbols
 
 
 def _normalize_scopes(scope: tuple[str, ...] | list[str] | None) -> tuple[str, ...]:
@@ -587,6 +665,7 @@ class GraphStore:
             include_hidden=include_hidden,
             skip_unparseable=skip_unparseable,
             scopes=scopes,
+            go_module=_read_go_module(root),
         )
 
     def sync_git_tree(
@@ -675,6 +754,7 @@ class GraphStore:
         include_hidden=False,
         skip_unparseable=False,
         scopes=(),
+        go_module="",
     ):
         started = monotonic()
         base_digest = hashlib.sha256()
@@ -683,6 +763,7 @@ class GraphStore:
             "treesitter_support.py",
             "java_extractor.py",
             "ts_extractor.py",
+            "go_extractor.py",
             "store.py",
         ):
             source_path = Path(__file__).with_name(source_name)
@@ -695,6 +776,7 @@ class GraphStore:
             "tree-sitter-java",
             "tree-sitter-typescript",
             "tree-sitter-javascript",
+            "tree-sitter-go",
             "tree-sitter-language-pack",
         ):
             try:
@@ -725,6 +807,7 @@ class GraphStore:
                 raw_cache[p] = data
             return raw_cache[p]
 
+
         self.db.execute("BEGIN IMMEDIATE")
         with self.db:
             old_rows = list(self.db.execute("SELECT path,blob_sha,module FROM files"))
@@ -745,6 +828,7 @@ class GraphStore:
             digest = base_digest.copy()
             # A layout change renames modules, so every file is re-extracted.
             digest.update(f"\0{source_root}\0{','.join(sorted(packages))}".encode())
+            digest.update(f"\0go:{go_module}".encode())
             if tsconfig_bytes:
                 digest.update(b"\0")
                 digest.update(tsconfig_bytes)
@@ -762,12 +846,13 @@ class GraphStore:
             if changed_set or deleted:
                 stem_groups: dict[str, set[str]] = defaultdict(set)
                 for p in (set(files) - set(skipped)) | set(old):
-                    stem_groups[_raw_stem_module(p, source_root)].add(p)
+                    stem_groups[_raw_stem_module(p, source_root, go_module)].add(p)
                 affected_stems = {
-                    _raw_stem_module(p, source_root) for p in (changed_set | deleted)
+                    _raw_stem_module(p, source_root, go_module)
+                    for p in (changed_set | deleted)
                 }
                 for p, mod in old_modules.items():
-                    raw_m = _raw_stem_module(p, source_root)
+                    raw_m = _raw_stem_module(p, source_root, go_module)
                     if mod != raw_m:
                         affected_stems.add(raw_m)
                         affected_stems.add(mod)
@@ -785,9 +870,10 @@ class GraphStore:
 
             def _insert_analysis(raw_analysis: FileAnalysis) -> None:
                 nonlocal parsed_count
-                analysis = _dedupe_analysis_symbols(
-                    _disambiguate_analysis(raw_analysis, taken_modules)
+                analysis, go_symbols = _prepare_analysis(
+                    raw_analysis, taken_modules, self.db
                 )
+                symbols_to_insert = _symbols_for_insert(analysis, go_symbols)
                 self.db.execute(
                     "INSERT INTO files VALUES(?,?,?,?,?)",
                     (
@@ -814,7 +900,7 @@ class GraphStore:
                             symbol.cx,
                             len(symbol.body) // 4 + 1,
                         )
-                        for symbol in analysis.symbols
+                        for symbol in symbols_to_insert
                     ],
                 )
                 self.db.executemany(
@@ -837,7 +923,16 @@ class GraphStore:
                         for path in batch_paths:
                             raw = get_raw(path)
                             raw_cache.pop(path, None)
-                            tasks.append((path, raw, packages, source_root, path_aliases))
+                            tasks.append(
+                                (
+                                    path,
+                                    raw,
+                                    packages,
+                                    source_root,
+                                    path_aliases,
+                                    go_module,
+                                )
+                            )
                         for path, raw_analysis, err in pool.map(
                             _extract_worker, tasks, chunksize=16
                         ):
@@ -860,7 +955,8 @@ class GraphStore:
                             raw,
                             packages,
                             source_root,
-                            *( [path_aliases] if path_aliases else [] ),
+                            path_aliases,
+                            go_module,
                         )
                     except CodeGraphParseError as exc:
                         if not skip_unparseable:
@@ -875,7 +971,7 @@ class GraphStore:
             for path in sorted(set(old) & set(skipped)):
                 self.db.execute("DELETE FROM files WHERE path=?", (path,))
             if changed or removed:
-                self._rebind(source_root=source_root)
+                self._rebind(source_root=source_root, go_module=go_module)
             self.db.execute(
                 "INSERT INTO metadata(key,value) VALUES('engine_sha',?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -1009,7 +1105,44 @@ class GraphStore:
             detail = changed[0] if changed else "Python file set"
             raise StaleSnapshotError(f"snapshot is stale: Python source differs at {detail}; run codegraph-slicer sync ROOT --db DB")
 
-    def _rebind(self, source_root: str = ""):
+    def _add_go_implicit_inherits(self) -> None:
+        from .go_extractor import go_implicit_inherit_edges
+
+        symbols = {
+            row["symbol_id"]: row["kind"]
+            for row in self.db.execute("SELECT symbol_id,kind FROM symbols")
+        }
+        file_by_sid = {
+            row["symbol_id"]: row["file_path"]
+            for row in self.db.execute("SELECT symbol_id,file_path FROM symbols")
+        }
+        interface_ids = {
+            row["source_id"]
+            for row in self.db.execute(
+                "SELECT source_file,source_id FROM raw_edges WHERE kind='ABC_METHOD'"
+            )
+            if row["source_file"].endswith(".go")
+        }
+        if not interface_ids:
+            return
+        interface_bases: dict[str, list[str]] = defaultdict(list)
+        for row in self.db.execute(
+            "SELECT source_id,target_id FROM edges WHERE kind='INHERITS'"
+        ):
+            if row["source_id"] in interface_ids and row["target_id"] in interface_ids:
+                interface_bases[row["source_id"]].append(row["target_id"])
+        found = go_implicit_inherit_edges(
+            symbols, file_by_sid, interface_ids, interface_bases
+        )
+        self.db.executemany(
+            "INSERT OR IGNORE INTO edges VALUES(?,?,?,?,?)",
+            [
+                (file_by_sid[source], source, target, "INHERITS", 0)
+                for source, target in found
+            ],
+        )
+
+    def _rebind(self, source_root: str = "", go_module: str = ""):
         symbols = {
             row["symbol_id"]: row["kind"]
             for row in self.db.execute("SELECT symbol_id,kind FROM symbols")
@@ -1020,7 +1153,7 @@ class GraphStore:
         ts_modules = {row["module"] for row in file_rows if file_lang.get(row["path"]) == "ts"}
         lang_mod_map: dict[tuple[str, str], str] = {}
         for row in file_rows:
-            raw_mod = _raw_stem_module(row["path"], source_root)
+            raw_mod = _raw_stem_module(row["path"], source_root, go_module)
             if row["module"] != raw_mod:
                 lang_mod_map[(_lang_group(row["path"]), raw_mod)] = row["module"]
 
@@ -1248,6 +1381,7 @@ class GraphStore:
         self._resolve_cross_file_calls(
             symbols, file_lang, _rewrite_lang_target, resolve, unresolved_rows
         )
+        self._add_go_implicit_inherits()
         defines_rows = [
             (
                 row["file_path"],

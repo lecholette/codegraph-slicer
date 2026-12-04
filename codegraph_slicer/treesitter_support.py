@@ -38,6 +38,10 @@ def _bundled_wheel_parser(grammar: str):
             import tree_sitter_javascript
 
             return Parser(Language(tree_sitter_javascript.language()))
+        if grammar == "go":
+            import tree_sitter_go
+
+            return Parser(Language(tree_sitter_go.language()))
     except (ImportError, OSError, TypeError, ValueError, AttributeError, RuntimeError):
         return None
     return None
