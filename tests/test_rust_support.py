@@ -1,11 +1,16 @@
 """Rust (.rs) support: module naming, symbols, edges, slices, test paths."""
 
+import subprocess
 from pathlib import Path
 
 from codegraph_slicer import GraphStore, extract_file, slice_context
 from codegraph_slicer.ast_extractor import is_test_path
 from codegraph_slicer.cli import _fence_lang, _file_language
-from codegraph_slicer.rust_extractor import extract_rust_file, rust_module_name
+from codegraph_slicer.rust_extractor import (
+    _cargo_crate_name,
+    extract_rust_file,
+    rust_module_name,
+)
 
 WORKSPACE = {
     "Cargo.toml": """[workspace]
@@ -833,3 +838,130 @@ def test_rust_cargo_manifest_name_forms(tmp_path):
     assert rust_module_name("src/lib.rs", "", str(broken)) == "broken"
     # A manifest without any usable name also falls back to the root name.
     assert rust_module_name("src/lib.rs", "", str(nameless)) == "nameless"
+
+
+def test_rust_symlinked_cargo_manifest_is_not_read(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "Cargo.toml").write_text(
+        '[package]\nname = "leaked"\n', encoding="utf-8"
+    )
+    root = tmp_path / "repo"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "lib.rs").write_text("pub fn f() {}\n", encoding="utf-8")
+    (root / "Cargo.toml").symlink_to(outside / "Cargo.toml")
+
+    assert _cargo_crate_name(root) is None
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        modules = {
+            row["path"]: row["module"]
+            for row in store.rows("SELECT path, module FROM files")
+        }
+    assert modules == {"src/lib.rs": "repo"}
+    assert all("leaked" not in module for module in modules.values())
+
+
+def test_rust_scoped_sync_reads_crate_manifest_from_scope_ancestor(tmp_path):
+    root = tmp_path / "ws"
+    _write_workspace(root)
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root, scope=["crates/core/src/lib.rs"])
+        modules = {
+            row["path"]: row["module"]
+            for row in store.rows("SELECT path, module FROM files")
+        }
+    # The crate manifest sits above the scoped file, outside the scope itself.
+    assert modules == {"crates/core/src/lib.rs": "core_kit"}
+
+
+def _cargo_fixture(root: Path, crate_name: str) -> None:
+    (root / "src").mkdir(parents=True, exist_ok=True)
+    (root / "Cargo.toml").write_text(
+        f'[package]\nname = "{crate_name}"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    (root / "src" / "lib.rs").write_text(
+        "pub mod util;\n\npub struct Widget { pub n: u32 }\n", encoding="utf-8"
+    )
+    (root / "src" / "util.rs").write_text(
+        "pub fn helper(n: u32) -> u32 {\n    n + 1\n}\n", encoding="utf-8"
+    )
+
+
+def _file_modules(store) -> dict[str, str]:
+    return {
+        row["path"]: row["module"]
+        for row in store.rows("SELECT path, module FROM files")
+    }
+
+
+def _symbol_ids(store) -> set[str]:
+    return {row["symbol_id"] for row in store.rows("SELECT symbol_id FROM symbols")}
+
+
+def test_rust_incremental_sync_reextracts_when_cargo_name_changes(tmp_path):
+    root = tmp_path / "repo"
+    _cargo_fixture(root, "alpha")
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        before = _file_modules(store)
+        before_symbols = _symbol_ids(store)
+
+        (root / "Cargo.toml").write_text(
+            '[package]\nname = "beta"\nversion = "0.1.0"\n', encoding="utf-8"
+        )
+        store.sync_workspace(root)
+        incremental = _file_modules(store)
+        incremental_symbols = _symbol_ids(store)
+
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        clean = _file_modules(store)
+        clean_symbols = _symbol_ids(store)
+
+    assert before == {"src/lib.rs": "alpha", "src/util.rs": "alpha.util"}
+    assert {"alpha:", "alpha:Widget", "alpha:Widget.n", "alpha.util:", "alpha.util:helper"} <= before_symbols
+    assert incremental == {"src/lib.rs": "beta", "src/util.rs": "beta.util"}
+    assert {"beta:", "beta:Widget", "beta:Widget.n", "beta.util:", "beta.util:helper"} <= incremental_symbols
+    assert not any(sid.startswith("alpha") for sid in incremental_symbols)
+    assert incremental == clean
+    assert incremental_symbols == clean_symbols
+
+
+def test_rust_revision_sync_reads_cargo_from_tree_not_worktree(tmp_path):
+    root = tmp_path / "repo"
+    _cargo_fixture(root, "alpha")
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
+
+    def git(*arguments):
+        subprocess.run(
+            ["git", "-C", str(root), *arguments],
+            env=env,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+    git("init", "-q")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "Fixture")
+    git("add", "-A")
+    git("commit", "-qm", "fixture")
+    # Uncommitted worktree rename must not leak into the HEAD snapshot.
+    (root / "Cargo.toml").write_text(
+        '[package]\nname = "beta"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+
+    with GraphStore(":memory:") as store:
+        store.sync_git_tree(root, "HEAD")
+        revision = _file_modules(store)
+        revision_symbols = _symbol_ids(store)
+
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        workspace = _file_modules(store)
+
+    assert revision == {"src/lib.rs": "alpha", "src/util.rs": "alpha.util"}
+    assert {"alpha:", "alpha:Widget", "alpha.util:helper"} <= revision_symbols
+    assert workspace == {"src/lib.rs": "beta", "src/util.rs": "beta.util"}

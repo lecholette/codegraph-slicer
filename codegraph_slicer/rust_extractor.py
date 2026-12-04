@@ -227,11 +227,11 @@ def _normalize_crate_name(name: str) -> str:
     return out
 
 
-def _cargo_crate_name(crate_dir: Path) -> str | None:
-    cargo = crate_dir / "Cargo.toml"
+def crate_name_from_cargo(source: bytes) -> str | None:
+    """Crate name declared by a Cargo.toml's [lib] or [package] section."""
     try:
-        data = tomllib.loads(cargo.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        data = tomllib.loads(source.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
         return None
     lib = data.get("lib")
     if isinstance(lib, dict) and isinstance(lib.get("name"), str) and lib["name"].strip():
@@ -246,10 +246,22 @@ def _cargo_crate_name(crate_dir: Path) -> str | None:
     return None
 
 
+def _cargo_crate_name(crate_dir: Path) -> str | None:
+    cargo = crate_dir / "Cargo.toml"
+    if cargo.is_symlink():
+        return None
+    try:
+        source = cargo.read_bytes()
+    except OSError:
+        return None
+    return crate_name_from_cargo(source)
+
+
 def _find_crate_dir(base: Path, limit: Path | None) -> Path | None:
     current = base.parent
     while True:
-        if (current / "Cargo.toml").is_file():
+        cargo = current / "Cargo.toml"
+        if cargo.is_file() and not cargo.is_symlink():
             return current
         if limit is not None and current == limit:
             return None
@@ -302,8 +314,34 @@ def _path_crate_fallback(parts: list[str], root: str) -> tuple[str, list[str]]:
     return "", parts
 
 
-def _crate_identity(path: str, root: str) -> tuple[str, list[str]]:
+def _manifest_crate(
+    parts: list[str], cargo_crates: dict[str, str] | None
+) -> tuple[str, list[str]] | None:
+    """Crate identity from a snapshot-provided Cargo.toml name map.
+
+    Keys are root-relative crate directories ("" for the root manifest). The
+    map lets a revision snapshot use the manifest text from its tree instead of
+    whatever Cargo.toml happens to be on disk.
+    """
+    if not cargo_crates:
+        return None
+    directory = PurePosixPath(*parts).parent if parts else PurePosixPath(".")
+    for ancestor in (directory, *directory.parents):
+        key = "" if ancestor.as_posix() == "." else ancestor.as_posix()
+        crate = cargo_crates.get(key)
+        if crate:
+            rel = parts[len(PurePosixPath(key).parts) :] if key else list(parts)
+            return crate, list(rel)
+    return None
+
+
+def _crate_identity(
+    path: str, root: str, cargo_crates: dict[str, str] | None = None
+) -> tuple[str, list[str]]:
     parts = list(PurePosixPath(path).parts)
+    override = _manifest_crate(parts, cargo_crates)
+    if override is not None:
+        return override
     crate_dir, crate_parts = _crate_dir_for(path, root)
     crate = _cargo_crate_name(crate_dir) if crate_dir is not None else None
     if crate:
@@ -330,9 +368,14 @@ def _module_parts(crate_parts: list[str]) -> list[str]:
     return [*rel[:-1], leaf] if leaf else rel[:-1]
 
 
-def rust_module_name(path: str, source_root: str = "", root: str = "") -> str:
+def rust_module_name(
+    path: str,
+    source_root: str = "",
+    root: str = "",
+    cargo_crates: dict[str, str] | None = None,
+) -> str:
     """Dotted module path for a Rust file: crate name plus its module path."""
-    crate, crate_parts = _crate_identity(path, root)
+    crate, crate_parts = _crate_identity(path, root, cargo_crates)
     mod_parts = _module_parts(crate_parts)
     pieces = [crate, *mod_parts] if crate else mod_parts
     return ".".join(p for p in pieces if p)
@@ -1538,8 +1581,12 @@ class _RustExtractor:
 
 
 def extract_rust_file(
-    path: str, source: bytes, source_root: str = "", root: str = ""
+    path: str,
+    source: bytes,
+    source_root: str = "",
+    root: str = "",
+    cargo_crates: dict[str, str] | None = None,
 ) -> FileAnalysis:
     text, data, root_node = parse_tree(source, path, "rust")
-    module = rust_module_name(path, source_root, root)
+    module = rust_module_name(path, source_root, root, cargo_crates)
     return _RustExtractor(path, text, data, root_node, module).run()

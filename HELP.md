@@ -656,14 +656,20 @@ is made.
 
 - Go module ids come from `go.mod` plus the package directory
   (`example.com/m/pkg`). Every `.go` file in a directory shares that one
-  module id, as Go packages do. Without a root `go.mod`, the directory name is
-  used.
+  module id, as Go packages do. Without a root `go.mod`, the file's relative
+  directory path is the module id (`x/util`), so same-named packages in
+  different directories stay separate.
+- Only the root `go.mod` is read; nested `go.mod` files in subdirectories are
+  ignored, so a nested module keeps the root module id plus its path.
 - A Go type gets an `INHERITS` edge to each in-repo interface whose required
   methods its method set covers, pointer receivers included. Satisfaction is
   structural, so no `implements` clause is needed.
 - Rust module ids are the crate name from the nearest `Cargo.toml` plus the
   module path (`grep_cli.process`). When no `Cargo.toml` can be read, the crate
   name comes from the `crates/<name>/src` or `<name>/src` layout.
+- Crate names come only from a literal `[lib].name` or `[package].name` string
+  in that `Cargo.toml`; a name inherited from a workspace manifest
+  (`name.workspace = true`) falls back to the path layout.
 - `impl Trait for Type` gives `Type` an `INHERITS` edge to the trait.
 - Files pulled in only by `#[cfg(test)] mod name;` count as tests, like
   `_test.go` files.

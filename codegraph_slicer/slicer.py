@@ -1938,12 +1938,14 @@ def _class_member_type_seeds(store, sid: str, row: dict) -> list[str]:
     return [
         m["symbol_id"]
         for m in store.rows(
-            """SELECT s.symbol_id, s.start_line, s.end_line FROM edges e
+            """SELECT s.symbol_id, s.file_path, s.start_line, s.end_line FROM edges e
                JOIN symbols s ON s.symbol_id=e.target_id
                WHERE e.source_id=? AND e.kind='DEFINES'""",
             (sid,),
         )
-        if m["start_line"] >= row["start_line"] and m["end_line"] <= row["end_line"]
+        if m["file_path"] == row["file_path"]
+        and m["start_line"] >= row["start_line"]
+        and m["end_line"] <= row["end_line"]
     ]
 
 

@@ -1,3 +1,4 @@
+import subprocess
 from pathlib import Path
 
 from codegraph_slicer import GraphStore, slice_context
@@ -517,3 +518,134 @@ def test_go_extract_file_accepts_explicit_module_path():
         "example.com/solo/solo:Thing",
         "example.com/solo/solo:NewThing",
     }
+
+
+def _git_fixture(root: Path, home: Path):
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(home)}
+
+    def git(*arguments):
+        subprocess.run(
+            ["git", "-C", str(root), *arguments],
+            env=env,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+    git("init", "-q")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "Fixture")
+    return git
+
+
+def test_go_revision_sync_reads_root_go_mod_from_tree(tmp_path):
+    root = tmp_path / "repo"
+    _write(
+        root,
+        {
+            "go.mod": "module example.com/m\n\ngo 1.22\n",
+            "pkg/a.go": """package pkg
+
+import "example.com/m/pkg/sub"
+
+func Run() {
+	sub.B()
+}
+""",
+            "pkg/sub/b.go": """package sub
+
+func B() {}
+""",
+        },
+    )
+    git = _git_fixture(root, tmp_path)
+    git("add", "-A")
+    git("commit", "-qm", "fixture")
+
+    with GraphStore(":memory:") as store:
+        store.sync_git_tree(root, "HEAD")
+        modules = {
+            row["path"]: row["module"]
+            for row in store.rows("SELECT path, module FROM files")
+        }
+        calls = _edge_set(store, "CALLS")
+
+    assert modules == {
+        "pkg/a.go": "example.com/m/pkg",
+        "pkg/sub/b.go": "example.com/m/pkg/sub",
+    }
+    assert calls == {("example.com/m/pkg:Run", "example.com/m/pkg/sub:B")}
+
+
+def test_go_without_manifest_uses_directory_path_not_parent_name(tmp_path):
+    root = tmp_path / "nogo"
+    _write(
+        root,
+        {
+            "x/util/u.go": "package util\n\nfunc Do() int { return 1 }\n",
+            "y/util/u.go": "package util\n\nfunc Do() int { return 2 }\n",
+            "z.go": "package root\n\nfunc Do() int { return 3 }\n",
+        },
+    )
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        modules = {
+            row["path"]: row["module"]
+            for row in store.rows("SELECT path, module FROM files")
+        }
+        symbols = {
+            row["symbol_id"] for row in store.rows("SELECT symbol_id FROM symbols")
+        }
+        # An incremental sync derives the same module ids from the path.
+        (root / "x" / "util" / "u.go").write_text(
+            "package util\n\nfunc Do() int { return 4 }\n", encoding="utf-8"
+        )
+        store.sync_workspace(root)
+        modules_after = {
+            row["path"]: row["module"]
+            for row in store.rows("SELECT path, module FROM files")
+        }
+
+    assert modules["x/util/u.go"] == "x/util"
+    assert modules["y/util/u.go"] == "y/util"
+    # Root-level files keep the bare stem.
+    assert modules["z.go"] == "z"
+    assert "x/util:Do" in symbols
+    assert "y/util:Do" in symbols
+    assert modules_after == modules
+
+
+def test_go_class_type_seeds_ignore_methods_from_other_files(tmp_path):
+    root = tmp_path / "seeds"
+    _write(
+        root,
+        {
+            "go.mod": "module example.com/m\n\ngo 1.22\n",
+            "p/a.go": """package p
+
+type T struct {
+	ID    int
+	Name  string
+	Extra int
+}
+""",
+            "p/b.go": """package p
+
+func (t T) Use(f Far) int {
+	return f.N
+}
+""",
+            "p/c.go": """package p
+
+type Far struct{ N int }
+""",
+        },
+    )
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        result = slice_context(store, ["example.com/m/p:T"], max_tokens=4000)
+
+    seeded = {
+        entry["symbol"] for entry in result["sections"].get("types_and_schemas", [])
+    }
+    assert "example.com/m/p:Far" not in seeded

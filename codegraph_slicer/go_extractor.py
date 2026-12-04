@@ -64,7 +64,9 @@ def go_module_name(path: str, go_module: str = "", source_root: str = "") -> str
         directory = ""
     if go_module:
         return f"{go_module}/{directory}" if directory else go_module
-    return PurePosixPath(rel).parent.name or PurePosixPath(rel).stem
+    # Without go.mod, keep distinct directories apart: x/util and y/util must
+    # not both collapse to the parent directory name "util".
+    return directory or PurePosixPath(rel).stem
 
 
 _GO_STRING_LITERALS = {"interpreted_string_literal", "raw_string_literal"}
