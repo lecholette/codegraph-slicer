@@ -360,6 +360,46 @@ def _field_member_target(raw_target: str, symbols: dict[str, str]) -> str | None
     return None
 
 
+_DEFERRED_READ_PREFIXES = ("__fieldof__", "__elemof__")
+
+
+def _deferred_read_target(
+    raw_target: str, resolve, field_types: dict[tuple[str, str], list[str]], symbols
+) -> str | None:
+    """Resolve an extractor-deferred READS path through cross-file FIELD_TYPE facts.
+
+    `__fieldof__<owner>~f1~f2` reads field f2 of the type of f1 on <owner>;
+    `__elemof__<owner>~f1~f2` starts from the element type of array field f1.
+    """
+    prefix = next((p for p in _DEFERRED_READ_PREFIXES if raw_target.startswith(p)), None)
+    if prefix is None:
+        return None
+    owner, sep, rest = raw_target[len(prefix) :].partition("~")
+    chain = [part for part in rest.split("~") if part]
+    cls_sid = resolve(owner) if sep else None
+    if not cls_sid or not chain:
+        return None
+    if prefix == "__elemof__":
+        fname, *chain = chain
+        candidates = field_types.get((cls_sid, fname), ())
+        if not candidates:
+            return None
+        cls_sid = candidates[0]
+    for fname in chain[:-1]:
+        candidates = field_types.get((cls_sid, fname), ())
+        if not candidates:
+            return None
+        cls_sid = candidates[0]
+    target = f"{cls_sid}.{chain[-1]}"
+    return target if target in symbols else _field_member_target(target, symbols)
+
+
+def _resolve_read_target(raw_target, resolve, field_types, symbols) -> str | None:
+    return _deferred_read_target(raw_target, resolve, field_types, symbols) or (
+        _field_member_target(raw_target, symbols)
+    )
+
+
 def _arity_ok(req: tuple[int, int | None], cand: tuple[int, int | None]) -> bool:
     r_min, _ = req
     c_min, c_max = cand
@@ -1160,6 +1200,9 @@ class GraphStore:
         )
         self.db.execute("DELETE FROM edges")
         self.db.execute("DELETE FROM diagnostics")
+        field_type_facts = self._load_type_facts(
+            file_lang, _rewrite_lang_target, resolve
+        )[2]
         unresolved_rows = []
         resolved_edge_rows: list[tuple[str, str, str, str, int]] = []
         for row in self.db.execute(
@@ -1172,7 +1215,9 @@ class GraphStore:
             )
             target = resolve(raw_target)
             if target is None and row["kind"] == "READS":
-                target = _field_member_target(raw_target, symbols)
+                target = _resolve_read_target(
+                    raw_target, resolve, field_type_facts, symbols
+                )
             if target is None:
                 unresolved_rows.append((row, raw_target))
             else:

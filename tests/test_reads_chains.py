@@ -272,6 +272,127 @@ class Publisher:
     assert ("pkg.engine:Publisher.publish", when) in reads
 
 
+def test_typescript_array_callback_params_take_receiver_element_type(tmp_path):
+    """Arrow callbacks of array methods read fields on the array's element type."""
+    root = tmp_path / "ts_callbacks"
+    _write(
+        root,
+        {
+            "src/model/backup_models.ts": """export class WhenPolicy {
+  kind: string = "";
+  at: string = "";
+  days: string[] = [];
+}
+
+export class BackupJobDefinition {
+  id: string = "";
+  enabled: boolean = false;
+  when: WhenPolicy = new WhenPolicy();
+}
+
+export class ScheduleDocument {
+  timezone: string = "";
+  jobs: BackupJobDefinition[] = [];
+}
+""",
+            "src/model/index.ts": 'export * from "./backup_models";\n',
+            "src/planner.ts": """import { BackupJobDefinition, ScheduleDocument } from "./model";
+
+export class CronWindowPlanner {
+  computeDueJobs(config: ScheduleDocument): string[] {
+    const enabledJobs: BackupJobDefinition[] = config.jobs.filter((j) => j.enabled);
+    return enabledJobs.map((j) => j.when.kind);
+  }
+}
+
+export function summarize(jobs: BackupJobDefinition[]): number {
+  jobs.sort((a, b) => a.id.localeCompare(b.id));
+  return jobs.reduce((total, job) => total + job.id.length, 0);
+}
+""",
+        },
+    )
+
+    reads = _reads(root)
+    owner = "planner:CronWindowPlanner.computeDueJobs"
+    # Receiver is a field typed `BackupJobDefinition[]` in another module, reached
+    # through a barrel re-export.
+    assert (owner, "model.backup_models:BackupJobDefinition.enabled") in reads
+    # Receiver is a local `BackupJobDefinition[]` declaration.
+    assert (owner, "model.backup_models:BackupJobDefinition.when") in reads
+    assert (owner, "model.backup_models:ScheduleDocument.jobs") in reads
+    # sort's two params and reduce's 2nd param take the element type too.
+    assert ("planner:summarize", "model.backup_models:BackupJobDefinition.id") in reads
+
+
+def test_typescript_for_of_readonly_array_and_field_init_local(tmp_path):
+    """`for (const x of readonly T[])` plus `const y = x.field` chains to field reads."""
+    root = tmp_path / "ts_forof"
+    _write(
+        root,
+        {
+            "src/model.ts": """export class BackupWindow {
+  kind: string = "";
+}
+
+export class BackupJobDefinition {
+  id: string = "";
+  when: BackupWindow = new BackupWindow();
+}
+
+export class TriggeredJobCursor {
+  job: BackupJobDefinition = new BackupJobDefinition();
+}
+""",
+            "src/engine.ts": """import { TriggeredJobCursor } from "./model";
+
+export function executeDueJobs(dueJobs: readonly TriggeredJobCursor[]): string {
+  let out = "";
+  for (const due of dueJobs) {
+    const job = due.job;
+    out = job.when.kind;
+  }
+  return out;
+}
+""",
+        },
+    )
+
+    reads = _reads(root)
+    assert ("engine:executeDueJobs", "model:BackupJobDefinition.when") in reads
+    assert ("engine:executeDueJobs", "model:BackupWindow.kind") in reads
+
+
+def test_typescript_union_annotated_param_reads_field(tmp_path):
+    """`x: T | null` parameters resolve to T for field reads."""
+    root = tmp_path / "ts_union"
+    _write(
+        root,
+        {
+            "src/outcome.ts": """export class StrategyExecutionOutcome {
+  hasStrategy: boolean = false;
+  packsCount: number | null = null;
+}
+""",
+            "src/publisher.ts": """import { StrategyExecutionOutcome } from "./outcome";
+
+export function publish(outcome: StrategyExecutionOutcome | null): number | null {
+  if (outcome === null) {
+    return null;
+  }
+  return outcome.packsCount;
+}
+""",
+        },
+    )
+
+    reads = _reads(root)
+    assert (
+        "publisher:publish",
+        "outcome:StrategyExecutionOutcome.packsCount",
+    ) in reads
+
+
 def test_field_member_target_maps_dotted_cross_file_reference():
     from codegraph_slicer.store import _field_member_target
 
