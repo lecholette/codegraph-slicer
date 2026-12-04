@@ -67,22 +67,23 @@ def go_module_name(path: str, go_module: str = "", source_root: str = "") -> str
     return PurePosixPath(rel).parent.name or PurePosixPath(rel).stem
 
 
+_GO_STRING_LITERALS = {"interpreted_string_literal", "raw_string_literal"}
+_GO_STRING_CONTENTS = {
+    "interpreted_string_literal_content",
+    "raw_string_literal_content",
+}
+
+
 def _go_string_value(data: bytes, node) -> str | None:
-    if node is None or node.type != "interpreted_string_literal":
+    if node is None or node.type not in _GO_STRING_LITERALS:
         return None
     parts = [
-        node_text(data, c)
-        for c in node.children
-        if c.type == "interpreted_string_literal_content"
+        node_text(data, c) for c in node.children if c.type in _GO_STRING_CONTENTS
     ]
     if parts:
         return "".join(parts)
     raw = node_text(data, node)
     return raw[1:-1] if len(raw) >= 2 else raw
-
-
-def _go_name_ident(data: bytes, node) -> str:
-    return node_text(data, node)
 
 
 def _go_name_qualified(data: bytes, node) -> str | None:
@@ -125,7 +126,6 @@ def _go_name_map(data: bytes, node) -> str | None:
 
 
 _GO_TYPE_NAME_HANDLERS = {
-    "type_identifier": _go_name_ident,
     "qualified_type": _go_name_qualified,
     "generic_type": _go_name_generic,
     "pointer_type": _go_name_pointer,
@@ -144,6 +144,8 @@ def _go_base_name(data: bytes, node) -> str | None:
     """Base type name, with package qualifier; pointers, slices and maps unwrap."""
     if node is None:
         return None
+    if node.type == "type_identifier":
+        return node_text(data, node)
     handler = _GO_TYPE_NAME_HANDLERS.get(node.type)
     return handler(data, node) if handler is not None else None
 
@@ -238,13 +240,16 @@ def _go_field_map_for(data: bytes, struct_type) -> dict[str, str]:
     return out
 
 
+def _go_known_type(ctx, name, *mappings):
+    for mapping in mappings:
+        if name in mapping:
+            return mapping[name]
+    return name if name in ctx.type_names else None
+
+
 def _type_of_ident(expr, ctx, depth):
     name = node_text(ctx.data, expr)
-    if name in ctx.local_types:
-        return ctx.local_types[name]
-    if name in ctx.field_types:
-        return ctx.field_types[name]
-    return name if name in ctx.type_names else None
+    return _go_known_type(ctx, name, ctx.local_types, ctx.field_types)
 
 
 def _type_of_selector(expr, ctx, depth):
@@ -267,9 +272,7 @@ def _type_of_composite(expr, ctx, depth):
 
 def _type_of_ident_call(function, ctx):
     name = node_text(ctx.data, function)
-    if name in ctx.func_returns:
-        return ctx.func_returns[name]
-    return name if name in ctx.type_names else None
+    return _go_known_type(ctx, name, ctx.func_returns)
 
 
 def _type_of_method_call(function, ctx, depth):
@@ -355,20 +358,27 @@ def _go_deferred_read(operand, field_name, ctx, line):
     return (f"__fieldof__{ctx.resolve(raw)}~{field_name}", line)
 
 
+def _go_selector_read_parts(node, ctx: _GoContext):
+    operand = node.child_by_field_name("operand")
+    field = node.child_by_field_name("field")
+    if operand is None or field is None:
+        return None
+    if operand.type == "identifier" and node_text(ctx.data, operand) in ctx.imports:
+        return None
+    return operand, field
+
+
 def _go_read_edge_for_node(node, write_ids, ctx: _GoContext):
     if node.type != "selector_expression" or node.id in write_ids:
         return None
     if _go_is_call_callee(node):
         return None
-    data = ctx.data
-    operand = node.child_by_field_name("operand")
-    field = node.child_by_field_name("field")
-    if operand is None or field is None:
+    parts = _go_selector_read_parts(node, ctx)
+    if parts is None:
         return None
-    if operand.type == "identifier" and node_text(data, operand) in ctx.imports:
-        return None
+    operand, field = parts
     owner_sid, field_map = _go_expr_owner(operand, ctx)
-    field_name = node_text(data, field)
+    field_name = node_text(ctx.data, field)
     if owner_sid is None:
         return _go_deferred_read(operand, field_name, ctx, start_line(node))
     if field_map is not None and field_name not in field_map:
@@ -502,12 +512,21 @@ def _bind_var_spec(spec, idx_names, declared, ctx, owner_sid, edges) -> None:
         ctx.local_types[node_text(ctx.data, name)] = raw or "?"
 
 
+def _specs_of(node, spec_type: str, list_type: str) -> list:
+    specs: list = []
+    for child in node.children:
+        if child.type == spec_type:
+            specs.append(child)
+        elif child.type == list_type:
+            specs.extend(c for c in child.children if c.type == spec_type)
+    return specs
+
+
 def _bind_var_declaration(desc, owner_sid, ctx, edges) -> None:
-    for spec in desc.children:
-        if spec.type == "var_spec":
-            declared = _go_base_name(ctx.data, spec.child_by_field_name("type"))
-            names = [c for c in spec.children if c.type == "identifier"]
-            _bind_var_spec(spec, names, declared, ctx, owner_sid, edges)
+    for spec in _specs_of(desc, "var_spec", "var_spec_list"):
+        declared = _go_base_name(ctx.data, spec.child_by_field_name("type"))
+        names = [c for c in spec.children if c.type == "identifier"]
+        _bind_var_spec(spec, names, declared, ctx, owner_sid, edges)
 
 
 def _bind_range_clause(desc, ctx: _GoContext) -> None:
@@ -686,12 +705,12 @@ def _field_symbols_for_decl(data, field, class_sid, lines) -> list[Symbol]:
     ]
 
 
-def _struct_spec_parts(data, spec):
+def _type_spec_parts(spec, node_type):
     if spec.type != "type_spec":
         return None
     name_node = spec.child_by_field_name("name")
     type_node = spec.child_by_field_name("type")
-    if name_node is None or type_node is None or type_node.type != "struct_type":
+    if name_node is None or type_node is None or type_node.type != node_type:
         return None
     return name_node, type_node
 
@@ -702,7 +721,7 @@ def _go_field_symbols(data: bytes, root, module: str, lines) -> list[Symbol]:
         if top.type != "type_declaration":
             continue
         for spec in top.children:
-            parts = _struct_spec_parts(data, spec)
+            parts = _type_spec_parts(spec, "struct_type")
             if parts is None:
                 continue
             class_sid = f"{module}:{node_text(data, parts[0])}"
@@ -747,18 +766,6 @@ def _interface_member_edges(member, iface_sid, ctx, edges) -> None:
         return
 
 
-def _interface_spec(data, spec):
-    if spec.type != "type_spec":
-        return None
-    name_node = spec.child_by_field_name("name")
-    type_node = spec.child_by_field_name("type")
-    if name_node is None or type_node is None:
-        return None
-    if type_node.type != "interface_type":
-        return None
-    return name_node, type_node
-
-
 def _go_interface_symbols(data, root, module, ctx, lines):
     symbols: list = []
     edges: list = []
@@ -766,7 +773,7 @@ def _go_interface_symbols(data, root, module, ctx, lines):
         if top.type != "type_declaration":
             continue
         for spec in top.children:
-            parts = _interface_spec(data, spec)
+            parts = _type_spec_parts(spec, "interface_type")
             if parts is None:
                 continue
             iface_sid = f"{module}:{node_text(data, parts[0])}"
@@ -825,16 +832,6 @@ def _go_function_metadata(data: bytes, root):
     return func_returns, method_returns
 
 
-def _import_spec_nodes(top) -> list:
-    specs = []
-    for child in top.children:
-        if child.type == "import_spec":
-            specs.append(child)
-        elif child.type == "import_spec_list":
-            specs.extend(c for c in child.children if c.type == "import_spec")
-    return specs
-
-
 def _import_alias(data, spec, import_path) -> str:
     name_node = spec.child_by_field_name("name")
     if name_node is not None and name_node.type == "package_identifier":
@@ -848,7 +845,7 @@ def _collect_go_imports(data, root, module, go_module):
     for top in root.children:
         if top.type != "import_declaration":
             continue
-        for spec in _import_spec_nodes(top):
+        for spec in _specs_of(top, "import_spec", "import_spec_list"):
             import_path = _go_string_value(data, spec.child_by_field_name("path"))
             if not import_path or not _go_in_repo(import_path, go_module):
                 continue

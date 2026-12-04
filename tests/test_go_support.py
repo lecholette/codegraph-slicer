@@ -293,6 +293,216 @@ func (r *testRepo) Find(id int) int { return r.n - id }
     assert implementors == {"example.com/t/core:ProdRepo"}
 
 
+def test_go_var_declarations_bind_types_for_calls_and_reads(tmp_path):
+    root = tmp_path / "vars"
+    _write(
+        root,
+        {
+            "go.mod": "module example.com/shop\n\ngo 1.22\n",
+            "core/vars.go": """package core
+
+type Item struct {
+	ID   int
+	Name string
+}
+
+type Grouped struct {
+	Flag int
+}
+
+func Pair() (Item, error) { return Item{}, nil }
+
+func Make() Item { return Item{} }
+
+func makeStruct() struct{ N int } { return struct{ N int }{} }
+
+func helper() int { return 1 }
+
+func f() int { return 2 }
+
+func UseVars(items []Item) int {
+	var a Item
+	var b, c = Pair()
+	var (
+		d Grouped
+		e = Make()
+	)
+	var f = helper
+	var g = f()
+	var h = len(items)
+	var x = makeStruct()
+	_ = c
+	_ = h
+	_ = d.Flag
+	_ = x.N
+	return a.ID + b.ID + e.ID + g
+}
+
+func PairUse() int {
+	first, err := Pair()
+	_ = err
+	return first.ID
+}
+
+func RangeItems(items []Item) int {
+	total := 0
+	for _, item := range items {
+		total += item.ID
+	}
+	for _, raw := range make([]int, 0) {
+		total += raw
+	}
+	return total
+}
+""",
+        },
+    )
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        calls = _edge_set(store, "CALLS")
+        reads = _edge_set(store, "READS")
+        uses_type = _edge_set(store, "USES_TYPE")
+
+    # Only variables whose type the extractor resolved produce field reads;
+    # each name below comes from a different declaration/value form.
+    assert (f"{CORE}:UseVars", f"{CORE}:Item.ID") in reads
+    # d lives in a grouped var (...); its declared type must still bind.
+    assert (f"{CORE}:UseVars", f"{CORE}:Grouped.Flag") in reads
+    assert (f"{CORE}:RangeItems", f"{CORE}:Item.ID") in reads
+    # Pair has a multi-value result list; the first value is an Item.
+    assert (f"{CORE}:PairUse", f"{CORE}:Item.ID") in reads
+
+    assert (f"{CORE}:UseVars", f"{CORE}:Pair") in calls
+    assert (f"{CORE}:UseVars", f"{CORE}:Make") in calls
+    assert (f"{CORE}:UseVars", f"{CORE}:makeStruct") in calls
+    assert (f"{CORE}:UseVars", f"{CORE}:f") in calls
+
+    assert (f"{CORE}:UseVars", f"{CORE}:Item") in uses_type
+    assert (f"{CORE}:RangeItems", f"{CORE}:Item") in uses_type
+
+
+def test_go_channels_and_type_specs_emit_symbols(tmp_path):
+    root = tmp_path / "types"
+    _write(
+        root,
+        {
+            "go.mod": "module example.com/shop\n\ngo 1.22\n",
+            "core/types.go": """package core
+
+type Payload struct{ N int }
+
+type C chan Payload
+type R <-chan Payload
+type S chan<- Payload
+type Alias = Payload
+type Box[T any] struct{ V T }
+
+func Consume(ch chan Payload, r <-chan Payload, s chan<- Payload) {
+	_ = ch
+	_ = r
+	_ = s
+}
+""",
+        },
+    )
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        symbols = {
+            row["symbol_id"]: row
+            for row in store.rows(
+                "SELECT symbol_id, kind, signature FROM symbols"
+            )
+        }
+        uses_type = _edge_set(store, "USES_TYPE")
+
+    for name in ("C", "R", "S", "Alias", "Box"):
+        assert symbols[f"{CORE}:{name}"]["kind"] == "class"
+    assert "chan Payload" in symbols[f"{CORE}:C"]["signature"]
+    assert "<-chan Payload" in symbols[f"{CORE}:R"]["signature"]
+    assert "chan<- Payload" in symbols[f"{CORE}:S"]["signature"]
+    assert symbols[f"{CORE}:Alias"]["signature"] == "Alias = Payload"
+    assert symbols[f"{CORE}:Box"]["signature"] == "type Box struct"
+
+    assert (f"{CORE}:Consume", f"{CORE}:Payload") in uses_type
+
+
+def test_go_interface_members_and_embedded_interfaces(tmp_path):
+    root = tmp_path / "ifaces"
+    _write(
+        root,
+        {
+            "go.mod": "module example.com/shop\n\ngo 1.22\n",
+            "core/ifaces.go": """package core
+
+type Item struct{ ID int }
+
+type Reader interface {
+	Read() Item
+}
+
+type Writer interface {
+	Write(item Item) error
+}
+
+type ReadWriter interface {
+	Reader
+	Writer
+	Grab(x int) (Item, error)
+	Noop()
+}
+""",
+        },
+    )
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        symbols = {
+            row["symbol_id"]: row["kind"]
+            for row in store.rows("SELECT symbol_id, kind FROM symbols")
+        }
+        inherits = _edge_set(store, "INHERITS")
+        uses_type = _edge_set(store, "USES_TYPE")
+
+    assert (f"{CORE}:ReadWriter", f"{CORE}:Reader") in inherits
+    assert (f"{CORE}:ReadWriter", f"{CORE}:Writer") in inherits
+
+    assert symbols[f"{CORE}:Reader.Read"] == "method"
+    assert symbols[f"{CORE}:Writer.Write"] == "method"
+    assert symbols[f"{CORE}:ReadWriter.Grab"] == "method"
+    assert symbols[f"{CORE}:ReadWriter.Noop"] == "method"
+
+    assert (f"{CORE}:Reader.Read", f"{CORE}:Item") in uses_type
+    assert (f"{CORE}:Writer.Write", f"{CORE}:Item") in uses_type
+    assert (f"{CORE}:ReadWriter.Grab", f"{CORE}:Item") in uses_type
+
+
+def test_go_imports_accept_raw_string_paths(tmp_path):
+    root = tmp_path / "rawimport"
+    _write(
+        root,
+        {
+            "go.mod": "module example.com/shop\n\ngo 1.22\n",
+            "core/helper.go": """package core
+
+func Helper() int { return 1 }
+""",
+            "app/run.go": """package app
+
+import ""
+import `example.com/shop/core`
+
+func Run() int { return core.Helper() }
+""",
+        },
+    )
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        imports = _edge_set(store, "IMPORTS")
+        calls = _edge_set(store, "CALLS")
+
+    assert (f"{APP}:", f"{CORE}:") in imports
+    assert (f"{APP}:Run", f"{CORE}:Helper") in calls
+
+
 def test_go_extract_file_accepts_explicit_module_path():
     source = (
         b"package solo\n\n"
