@@ -19,6 +19,7 @@ Install the CLI and bundled skill, and your agent automatically checks repositor
 - [Installation & Agent Skill Setup](#installation--agent-skill-setup)
 - [How Your Agent Uses the Skill](#how-your-agent-uses-the-skill)
 - [The Basic CLI Workflow](#the-basic-cli-workflow)
+- [Using codegraph-slicer and datagraph-slicer Together](#using-codegraph-slicer-and-datagraph-slicer-together)
 - [Benchmark Results (`v0.3.11`)](#benchmark-results-v0311)
 - [When Something Goes Wrong](#when-something-goes-wrong)
 - [What's Inside](#whats-inside)
@@ -338,6 +339,89 @@ codegraph-slicer sync . --db /tmp/head.sqlite
 codegraph-slicer delta --base-db "$GRAPH" --head-db /tmp/head.sqlite \
   --forbid-import com.enterprise.runtime com.enterprise.execution --max-tokens 8000
 ```
+
+---
+
+## Using codegraph-slicer and datagraph-slicer Together
+
+A lot of data bugs have two halves: the application code that runs a query, and the warehouse model it reads. [`codegraph-slicer`](https://github.com/lecholette/codegraph-slicer) indexes the code (Python, Java, TypeScript, JavaScript). [`datagraph-slicer`](https://github.com/lecholette/datagraph-slicer) indexes the warehouse (`dbt` models, SQL, `DDL.csv`, Snowflake Semantic Views, Cortex Analyst YAML). Use both when a change crosses that line, for example renaming or retyping a column, changing a model's grain, deprecating a table, or tracing a wrong number in an API response back to its source.
+
+### Why you need both
+
+The link between the two graphs is the table or model name. Neither tool follows it.
+
+- `codegraph-slicer` doesn't parse SQL inside string literals. `conn.execute("SELECT ... FROM fct_orders")` shows up only as an unresolved `?conn.execute(...)` diagnostic, and `route --prompt "change fct_orders"` returns no anchors.
+- `datagraph-slicer impact` stops at `dbt` models, Semantic Views, Cortex Agents, and BI exposures. It doesn't see application code.
+
+Run only one and you see half the blast radius. We checked this on a small repo where one Python function queries a `dbt` model: each tool reported its own side and missed the other.
+
+### How to use them together
+
+Keep two databases (the schemas are different) and sync both from the same repo root so paths line up:
+
+```bash
+export CODEGRAPH_DB="$(mktemp -d)/code.sqlite" DATAGRAPH_DB="$(mktemp -d)/data.sqlite"
+codegraph-slicer sync . --db "$CODEGRAPH_DB"
+datagraph-slicer sync . --db "$DATAGRAPH_DB"
+```
+
+**Data → code** (a table, model, or column is changing):
+
+```bash
+# Warehouse side: downstream models, Semantic Views, agents, liveboards
+datagraph-slicer impact fct_orders --db "$DATAGRAPH_DB"
+
+# The bridge: find the code that names the table, plus each downstream model impact listed
+# (also try the schema-qualified name and any ORM class)
+grep -rnwE 'fct_orders|<downstream_model>' --include='*.py' --include='*.java' --include='*.ts' --include='*.js' .
+
+# Code side: transitive callers of each function the grep found (a single slice only shows direct callers)
+codegraph-slicer impact app/revenue.py:load_revenue --db "$CODEGRAPH_DB" --max-depth 3 --format markdown
+```
+
+**Code → data** (a function issues SQL and you need to know what it really reads):
+
+```bash
+codegraph-slicer slice --db "$CODEGRAPH_DB" app/revenue.py:load_revenue --format xml
+datagraph-slicer slice fct_orders --db "$DATAGRAPH_DB" --format xml        # grain, keys, invariants, model SQL
+datagraph-slicer flow fct_orders.amount --direction backward --db "$DATAGRAPH_DB"   # where the column comes from
+```
+
+**Pull requests that touch both sides:** run `codegraph-slicer delta` for code structure and `datagraph-slicer delta --base origin/main --head HEAD --workspace . --fail-on breaking` for metric drift, dropped filters, and PII. Neither covers the other's side.
+
+### Benchmarks
+
+We measured the hand-off on [`examples/acme_app`](https://github.com/lecholette/datagraph-slicer/tree/main/examples/acme_app): datagraph's `acme_warehouse` dbt project plus a small Python app layer (13 functions across repositories, services, and API handlers). No model calls. Each approach is a scripted sequence of real CLI calls. We count the tokens it puts in context (`cl100k_base`, raw CLI output) and check which ground-truth names or facts appear in that context. Results are byte-identical across runs. Reproduce from a `datagraph-slicer` checkout with `uv run --with tiktoken python benchmarks/run_code_data_link_bench.py`.
+
+**Task A, data → code:** `revenue_usd` on `fact_subscription_ledger_revenue` is changing. Find the affected warehouse objects (20) and app functions (13). Both sets are specific to that column.
+
+| Approach | Context tokens | Warehouse found | Code found |
+| :--- | ---: | ---: | ---: |
+| `grep -w` the table name, read matching files (one hop) | 3,546 | 19 / 20 | 2 / 13 |
+| Same, iterated on downstream model names and callers | 5,190 | 20 / 20 | 13 / 13 |
+| `datagraph-slicer impact` only | 259 | 20 / 20 | 0 / 13 |
+| `codegraph-slicer` only (grep the table, then `slice` + `impact`) | 918 | 0 / 20 | 7 / 13 |
+| Both: datagraph `impact`, grep its downstream models too, codegraph `slice` + `impact` | 1,608 | 20 / 20 | 10 / 13 |
+
+Each tool covers one side. Pairing them found 3 more functions than codegraph alone, because datagraph's downstream list (`fact_order_fulfillment_revenue`, `fact_erp_revenue_reconciliation`) gave grep names that never mention the changed table. Iterated grep-and-read found everything at about 3.2x the tokens. Part of that is scoring: a name counts as found when it appears in the context, and reading whole files surfaces names an agent might not flag as affected. The 3 functions the paired run missed are one chain that builds the table name at runtime (`f"fact_{kind}_ledger_revenue"`). No approach uses substring greps, since any pattern we picked would come from knowing the answer.
+
+**Task B, code → data:** for API handler `get_booking_trend`, what grain and filters define the number it returns (8 facts)?
+
+| Approach | Context tokens | Facts present |
+| :--- | ---: | ---: |
+| Read handler, service, DAO, the model's SQL, upstream SQL, `schema.yml` | 2,604 | 8 / 8 |
+| Both: codegraph `slice` handler → service → DAO, then datagraph `slice` + `flow` on the table it reads | 2,286 | 8 / 8 |
+| Same, with `--include-callee-bodies` on the service hop | 2,022 | 8 / 8 |
+
+Same recall, slightly fewer tokens. The read-files list was picked knowing the answer, and the paired chain follows only `app/services/` and `app/repositories/` callees.
+
+Caveats: one small synthetic fixture with ground truth we wrote. Tokens measure context size, not round trips (the paired runs need several sequential CLI calls) or answer quality. Whole-file reads grow with file size and slices mostly don't, so the gap on a real codebase may be larger or smaller.
+
+### Limits
+
+The grep step is the weak link. It misses SQL built at runtime, ORMs that derive table names, and views that wrap the table under another name. An empty grep doesn't prove that no code depends on the table, so say so when you cite the result.
+
+Both agent skills ([`codegraph-slicer`](https://github.com/lecholette/codegraph-slicer/blob/main/.claude/skills/codegraph-slicer/SKILL.md), [`datagraph-slicer`](https://github.com/lecholette/datagraph-slicer/blob/main/.claude/skills/datagraph-slicer/SKILL.md)) describe this hand-off, so an agent with both installed will use it without being told.
 
 ---
 

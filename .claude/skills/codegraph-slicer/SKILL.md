@@ -6,6 +6,7 @@ description: >-
   or JavaScript (.js, .jsx, .mjs, .cjs) codebase—before reading large source files (>=300 lines) or grepping across
   packages. Static code graph (`v0.3.15`): sync, map (--recommend-workflow), route, slice (--db or zero-setup --root
   lazy mode, --outline --format hybrid, --contracts), impact, flow, and delta. Not for runtime behavior or running tests.
+  Pairs with `datagraph-slicer` when code queries warehouse tables/dbt models (link by table name).
 ---
 
 # codegraph-slicer
@@ -101,6 +102,18 @@ Errors go to stderr with exit 2. An empty result is exit 0.
 
 Anchors: `pkg.mod:qualname`, `pkg.mod:` (whole module), `path/file.py:qualname`, `path/File.java:Class.method`, `path/file.ts:Class.method`, `path/file.js:Class.method`, or `path/file:LINE`.
 `flow` takes only Python (`.py`) function or method anchors.
+
+## Working with datagraph-slicer (code ↔ data links)
+
+`datagraph-slicer` is the sister tool for the warehouse side: dbt models, SQL, `DDL.csv`, Snowflake Semantic Views, and Cortex YAML. Use both when a task crosses the boundary between application code and the tables it reads or writes, such as renaming a column, changing a model's grain, or debugging a wrong number on a dashboard that app code also serves.
+
+**The link is the table or model name, and neither tool follows it.** `codegraph-slicer` doesn't parse SQL inside string literals, so a query like `"SELECT ... FROM fct_orders"` shows up only as an unresolved `?conn.execute(...)` diagnostic, and `route --prompt "change fct_orders"` returns no anchors. `datagraph-slicer impact` lists downstream dbt models, Semantic Views, Cortex Agents, and liveboards, but not application callers. You bridge the two by hand:
+
+- **Data → code** (a table, model, or column is changing): run `datagraph-slicer impact <model> --db "$DATAGRAPH_DB"` for the warehouse blast radius, then `grep -rnw '<model_name>' --include='*.py' --include='*.java' --include='*.ts' --include='*.js' .` for the model and every downstream model `impact` lists (also try the schema-qualified name and any ORM model/class that maps the table) to find the code call sites. Run `codegraph-slicer impact <anchor> --max-depth 3` on each enclosing function for transitive callers; one `slice` only shows direct callers.
+- **Code → data** (a function issues SQL or calls an ORM model): read the table names out of the `slice` body or its `?` diagnostics, then run `datagraph-slicer slice <table> --db "$DATAGRAPH_DB" --format xml` for grain, keys, invariants, and the model's SQL, or `datagraph-slicer flow <model>.<col> --direction backward` to see where a column's value comes from.
+- **Keep two databases.** Each tool has its own schema; never point both at one SQLite file. Use `CODEGRAPH_DB` and `DATAGRAPH_DB`, and run both `sync`s from the same repo root so paths line up.
+- **PRs that touch both sides:** run `codegraph-slicer delta` for code structure and `datagraph-slicer delta --base origin/main --head HEAD --workspace . --fail-on breaking` for metric drift, dropped filters, and PII. Neither one covers the other's side.
+- **State the gap when you cite results.** A grep for a table name misses dynamically built SQL, ORMs that derive table names, and views with other names. An empty grep doesn't prove nothing in the code depends on the table.
 
 ## Limits (state them when you cite output)
 
