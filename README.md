@@ -371,11 +371,12 @@ datagraph-slicer sync . --db "$DATAGRAPH_DB"
 # Warehouse side: downstream models, Semantic Views, agents, liveboards
 datagraph-slicer impact fct_orders --db "$DATAGRAPH_DB"
 
-# The bridge: find the code that names the table (also try the schema-qualified name and any ORM class)
-grep -rnw 'fct_orders' --include='*.py' --include='*.java' --include='*.ts' --include='*.js' .
+# The bridge: find the code that names the table, plus each downstream model impact listed
+# (also try the schema-qualified name and any ORM class)
+grep -rnwE 'fct_orders|<downstream_model>' --include='*.py' --include='*.java' --include='*.ts' --include='*.js' .
 
-# Code side: pass every enclosing function from the grep to one slice to get its callers
-codegraph-slicer slice --db "$CODEGRAPH_DB" --outline --format hybrid app/revenue.py:load_revenue
+# Code side: transitive callers of each function the grep found (a single slice only shows direct callers)
+codegraph-slicer impact app/revenue.py:load_revenue --db "$CODEGRAPH_DB" --max-depth 3 --format markdown
 ```
 
 **Code → data** (a function issues SQL and you need to know what it really reads):
@@ -387,6 +388,34 @@ datagraph-slicer flow fct_orders.amount --direction backward --db "$DATAGRAPH_DB
 ```
 
 **Pull requests that touch both sides:** run `codegraph-slicer delta` for code structure and `datagraph-slicer delta --base origin/main --head HEAD --workspace . --fail-on breaking` for metric drift, dropped filters, and PII. Neither covers the other's side.
+
+### Benchmarks
+
+We measured the hand-off on [`examples/acme_app`](https://github.com/lecholette/datagraph-slicer/tree/main/examples/acme_app): datagraph's `acme_warehouse` dbt project plus a small Python app layer (13 functions across repositories, services, and API handlers). No model calls. Each approach is a scripted sequence of real CLI calls. We count the tokens it puts in context (`cl100k_base`, raw CLI output) and check which ground-truth names or facts appear in that context. Results are byte-identical across runs. Reproduce from a `datagraph-slicer` checkout with `uv run --with tiktoken python benchmarks/run_code_data_link_bench.py`.
+
+**Task A, data → code:** `revenue_usd` on `fact_subscription_ledger_revenue` is changing. Find the affected warehouse objects (20) and app functions (13). Both sets are specific to that column.
+
+| Approach | Context tokens | Warehouse found | Code found |
+| :--- | ---: | ---: | ---: |
+| `grep -w` the table name, read matching files (one hop) | 3,546 | 19 / 20 | 2 / 13 |
+| Same, iterated on downstream model names and callers | 5,190 | 20 / 20 | 13 / 13 |
+| `datagraph-slicer impact` only | 259 | 20 / 20 | 0 / 13 |
+| `codegraph-slicer` only (grep the table, then `slice` + `impact`) | 918 | 0 / 20 | 7 / 13 |
+| Both: datagraph `impact`, grep its downstream models too, codegraph `slice` + `impact` | 1,608 | 20 / 20 | 10 / 13 |
+
+Each tool covers one side. Pairing them found 3 more functions than codegraph alone, because datagraph's downstream list (`fact_order_fulfillment_revenue`, `fact_erp_revenue_reconciliation`) gave grep names that never mention the changed table. Iterated grep-and-read found everything at about 3.2x the tokens. Part of that is scoring: a name counts as found when it appears in the context, and reading whole files surfaces names an agent might not flag as affected. The 3 functions the paired run missed are one chain that builds the table name at runtime (`f"fact_{kind}_ledger_revenue"`). No approach uses substring greps, since any pattern we picked would come from knowing the answer.
+
+**Task B, code → data:** for API handler `get_booking_trend`, what grain and filters define the number it returns (8 facts)?
+
+| Approach | Context tokens | Facts present |
+| :--- | ---: | ---: |
+| Read handler, service, DAO, the model's SQL, upstream SQL, `schema.yml` | 2,604 | 8 / 8 |
+| Both: codegraph `slice` handler → service → DAO, then datagraph `slice` + `flow` on the table it reads | 2,286 | 8 / 8 |
+| Same, with `--include-callee-bodies` on the service hop | 2,022 | 8 / 8 |
+
+Same recall, slightly fewer tokens. The read-files list was picked knowing the answer, and the paired chain follows only `app/services/` and `app/repositories/` callees.
+
+Caveats: one small synthetic fixture with ground truth we wrote. Tokens measure context size, not round trips (the paired runs need several sequential CLI calls) or answer quality. Whole-file reads grow with file size and slices mostly don't, so the gap on a real codebase may be larger or smaller.
 
 ### Limits
 
