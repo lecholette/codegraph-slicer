@@ -977,9 +977,11 @@ def _target_item_with_preamble(
     }
 
 
-def _is_test_symbol(row):
+def _is_test_symbol(row, store=None):
     path = row["file_path"].replace("\\", "/")
     if is_test_path(path):
+        return True
+    if store is not None and store.is_test_file(path):
         return True
     parts = path.split("/")
     name = parts[-1]
@@ -1198,7 +1200,7 @@ def _recover_chained_callers(store, row, chosen, all_target_in_test, callers, ca
         csid = related["symbol_id"]
         if csid in chosen or related["kind"] not in {"function", "async_function", "method"}:
             continue
-        if not all_target_in_test and _is_test_symbol(related):
+        if not all_target_in_test and _is_test_symbol(related, store):
             continue
         diag_target = related["diag_target"]
         if not (
@@ -1923,6 +1925,27 @@ def _collect_interface_method_seeds(store, sid: str, pub_short_names: set[str]) 
     return iface_methods
 
 
+def _class_member_type_seeds(store, sid: str, row: dict) -> list[str]:
+    """DEFINES targets nested inside the class declaration.
+
+    In Java/TS/Python methods live inside the class body, so their type usage is
+    part of the class. In Go/Rust methods are separate symbols in other ranges;
+    seeding the type closure through them would pull the whole package's types
+    into the anchor's required definitions. Only members whose span is contained
+    in the class span are true declaration members.
+    """
+    return [
+        m["symbol_id"]
+        for m in store.rows(
+            """SELECT s.symbol_id, s.start_line, s.end_line FROM edges e
+               JOIN symbols s ON s.symbol_id=e.target_id
+               WHERE e.source_id=? AND e.kind='DEFINES'""",
+            (sid,),
+        )
+        if m["start_line"] >= row["start_line"] and m["end_line"] <= row["end_line"]
+    ]
+
+
 def _collect_class_call_seeds(store, sid: str, row: dict) -> tuple[list[str], list[str]]:
     if row["kind"] != "class":
         return [sid], [sid]
@@ -2178,6 +2201,62 @@ def _condense_or_drop_depth2_types(
     return required
 
 
+def _drop_field_readers_for_budget(sections, result_fn, required, max_tokens):
+    """Field readers are enrichment; drop the largest groups before failing the anchor."""
+    entries = sorted(
+        sections.get("field_readers", []), key=lambda e: (-len(e["text"]), e["symbol"])
+    )
+    for entry in entries:
+        if required["tokens"] <= max_tokens:
+            break
+        sections["field_readers"] = [
+            e for e in sections["field_readers"] if e["symbol"] != entry["symbol"]
+        ]
+        required = result_fn()
+    return required
+
+
+def _condense_types_for_budget(
+    sections, types, type_depths, item_fn, result_fn, required, max_tokens
+):
+    """Reduce a class anchor's type closure to signatures (then drop far types).
+
+    Single-anchor slices do not take the multi-anchor condensation path, so a
+    large Go struct with a deep type closure can exhaust the budget even though
+    its own declaration fits.
+    """
+    entries = sorted(
+        (e for e in sections["types_and_schemas"] if e["symbol"] in types),
+        key=lambda e: (-type_depths.get(e["symbol"], 1), -len(e["text"]), e["symbol"]),
+    )
+    far = [e for e in entries if type_depths.get(e["symbol"], 1) > 1]
+    required = _condense_depth2_types_to_signatures(
+        far, sections, types, item_fn, result_fn, required, max_tokens
+    )
+    if required["tokens"] > max_tokens:
+        required = _drop_depth2_types(far, sections, result_fn, required, max_tokens)
+    if required["tokens"] > max_tokens:
+        required = _condense_depth2_types_to_signatures(
+            entries, sections, types, item_fn, result_fn, required, max_tokens
+        )
+    return required
+
+
+def _fit_required_sections(
+    chosen, sections, types, type_depths, item_fn, result_fn, required, max_tokens
+):
+    if len(chosen) != 1 or required["tokens"] <= max_tokens:
+        return required
+    required = _drop_field_readers_for_budget(
+        sections, result_fn, required, max_tokens
+    )
+    if required["tokens"] <= max_tokens:
+        return required
+    return _condense_types_for_budget(
+        sections, types, type_depths, item_fn, result_fn, required, max_tokens
+    )
+
+
 def _implementor_entries(store, chosen) -> list[dict]:
     implementors: dict[str, dict] = {}
     for sid, row in sorted(chosen.items()):
@@ -2189,7 +2268,8 @@ def _implementor_entries(store, chosen) -> list[dict]:
             (sid,),
         ):
             if related["symbol_id"] not in chosen:
-                implementors[related["symbol_id"]] = related
+                if not _is_test_symbol(related, store):
+                    implementors[related["symbol_id"]] = related
     return [
         _slice_item(r, False)
         for r in sorted(
@@ -2340,7 +2420,7 @@ def _slice_context_in_snapshot(
         )
     }
     item = _slice_item
-    all_target_in_test = all(_is_test_symbol(r) for r in chosen.values())
+    all_target_in_test = all(_is_test_symbol(r, store) for r in chosen.values())
     types = {}
     type_depths: dict[str, int] = {}
     callers = {}
@@ -2387,11 +2467,7 @@ def _slice_context_in_snapshot(
                     type_depths.setdefault(enclosing_class_sid, 1)
                     enclosing_py_classes.add(enclosing_class_sid)
         elif row["kind"] == "class":
-            for mrow in store.rows(
-                "SELECT target_id FROM edges WHERE source_id=? AND kind='DEFINES'",
-                (sid,),
-            ):
-                type_seeds.append(mrow["target_id"])
+            type_seeds.extend(_class_member_type_seeds(store, sid, row))
         for seed_id in type_seeds:
             for related in store.rows(
                 """WITH RECURSIVE closure(node,depth) AS (
@@ -2420,7 +2496,7 @@ def _slice_context_in_snapshot(
                 (c_seed,),
             ):
                 csid = related["symbol_id"]
-                if csid not in chosen and (all_target_in_test or not _is_test_symbol(related)):
+                if csid not in chosen and (all_target_in_test or not _is_test_symbol(related, store)):
                     callers[csid] = related
                     caller_lines.setdefault(csid, set()).add(related["call_line"])
         _recover_chained_callers(store, row, chosen, all_target_in_test, callers, caller_lines)
@@ -2431,7 +2507,11 @@ def _slice_context_in_snapshot(
                     ORDER BY s.symbol_id""",
                 (d_seed,),
             ):
-                if related["symbol_id"] not in chosen and related["symbol_id"] not in types:
+                if (
+                    related["symbol_id"] not in chosen
+                    and related["symbol_id"] not in types
+                    and (all_target_in_test or not _is_test_symbol(related, store))
+                ):
                     callees[related["symbol_id"]] = related
 
     sections = _ordered_sections(
@@ -2708,6 +2788,9 @@ def _slice_context_in_snapshot(
         required = _condense_or_drop_depth2_types(
             sections, types, type_depths, item, result, required, max_tokens
         )
+    required = _fit_required_sections(
+        chosen, sections, types, type_depths, item, result, required, max_tokens
+    )
     if required["tokens"] > max_tokens and any(
         totals[name] > len(sections[name])
         for name in ("upstream_callers", "downstream_dependencies")

@@ -273,6 +273,83 @@ def test_rust_slices_list_implementors_and_field_readers(tmp_path):
     assert "app.frame:Frame.area" in text
 
 
+def _cfg_test_workspace(root: Path) -> None:
+    (root / "crates/matcher/src").mkdir(parents=True, exist_ok=True)
+    (root / "crates/matcher/Cargo.toml").write_text(
+        '[package]\nname = "grep-matcher"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    (root / "crates/matcher/src/lib.rs").write_text(
+        """pub trait Matcher {
+    fn find(&self, haystack: &[u8]) -> bool;
+}
+
+pub struct RealMatcher {
+    pub n: u32,
+}
+
+impl Matcher for RealMatcher {
+    fn find(&self, _haystack: &[u8]) -> bool {
+        self.n > 0
+    }
+}
+
+#[cfg(test)]
+mod testutil;
+
+#[cfg(test)]
+mod helpers;
+""",
+        encoding="utf-8",
+    )
+    (root / "crates/matcher/src/testutil.rs").write_text(
+        """use crate::Matcher;
+
+pub struct RegexMatcher {
+    pub n: u32,
+}
+
+impl Matcher for RegexMatcher {
+    fn find(&self, _haystack: &[u8]) -> bool {
+        self.n > 1
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    (root / "crates/matcher/src/helpers").mkdir(parents=True, exist_ok=True)
+    (root / "crates/matcher/src/helpers/mod.rs").write_text(
+        """use crate::Matcher;
+
+pub struct DirectoryMatcher;
+
+impl Matcher for DirectoryMatcher {
+    fn find(&self, _haystack: &[u8]) -> bool {
+        true
+    }
+}
+""",
+        encoding="utf-8",
+    )
+
+
+def test_rust_cfg_test_modules_are_classified_as_test_code(tmp_path):
+    root = tmp_path / "cfg_test"
+    _cfg_test_workspace(root)
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        assert store.is_test_file("crates/matcher/src/testutil.rs")
+        assert store.is_test_file("crates/matcher/src/helpers/mod.rs")
+        assert not store.is_test_file("crates/matcher/src/lib.rs")
+
+        result = slice_context(store, ["grep_matcher:Matcher"], max_tokens=4000)
+
+    implementors = {
+        entry["symbol"] for entry in result["sections"].get("implementors", [])
+    }
+    assert implementors == {"grep_matcher:RealMatcher"}
+
+
 def test_rust_inline_cfg_test_module_is_skipped():
     source = b"""pub struct Real { pub x: u32 }
 

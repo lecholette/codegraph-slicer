@@ -172,6 +172,28 @@ def _raw_stem_module(
     return p.replace("/", ".")
 
 
+def _rust_cfg_test_files(files, get_raw) -> set[str]:
+    """Rust files included only via `#[cfg(test)] mod name;` declarations."""
+    from .rust_extractor import cfg_test_module_files
+
+    declared: set[str] = set()
+    for path in files:
+        if path.endswith(".rs"):
+            declared |= cfg_test_module_files(path, get_raw(path))
+    return declared & set(files)
+
+
+def _sync_test_files(db, files, get_raw, changed, deleted, skipped) -> set[str]:
+    """Recompute test-file classification, reusing the prior set when nothing changed."""
+    if changed or deleted:
+        return _rust_cfg_test_files(files, get_raw) - set(skipped)
+    row = db.execute("SELECT value FROM metadata WHERE key='test_files'").fetchone()
+    try:
+        return set(json.loads(row[0])) if row else set()
+    except (TypeError, ValueError):
+        return set()
+
+
 def _parse_go_module(raw: bytes) -> str:
     try:
         text = raw.decode("utf-8")
@@ -629,6 +651,22 @@ class GraphStore:
     def close(self):
         self.db.close()
 
+    def test_paths(self) -> set[str]:
+        """Files classified as test code at sync time (e.g. Rust cfg(test) modules)."""
+        if getattr(self, "_test_paths", None) is None:
+            row = self.db.execute(
+                "SELECT value FROM metadata WHERE key='test_files'"
+            ).fetchone()
+            try:
+                self._test_paths = set(json.loads(row[0])) if row else set()
+            except (TypeError, ValueError):
+                self._test_paths = set()
+        return self._test_paths
+
+    def is_test_file(self, path: str) -> bool:
+        clean = str(path).replace("\\", "/")
+        return is_test_path(clean) or clean in self.test_paths()
+
     @contextlib.contextmanager
     def read_snapshot(self):
         if self.db.in_transaction:
@@ -880,6 +918,9 @@ class GraphStore:
                         if p in files and p not in skipped:
                             changed_set.add(p)
             changed = sorted(changed_set)
+            self._test_paths = _sync_test_files(
+                self.db, files, get_raw, changed, deleted, skipped
+            )
             for path in sorted(deleted | set(changed)):
                 self.db.execute("DELETE FROM files WHERE path=?", (path,))
             taken_modules = {
@@ -1009,6 +1050,7 @@ class GraphStore:
                 ("include_hidden", "1" if include_hidden else "0"),
                 ("tsconfig_sha", tsconfig_sha),
                 ("skipped_files", json.dumps(skipped, sort_keys=True)),
+                ("test_files", json.dumps(sorted(self._test_paths))),
                 ("scopes", json.dumps(list(scopes))),
             ):
                 self.db.execute(
@@ -1455,14 +1497,14 @@ class GraphStore:
     ):
         if edge_buf is not None:
             edge_buf.append((src_file, src_id, tgt, "CALLS", line))
-            if is_test_path(src_file):
+            if self.is_test_file(src_file):
                 edge_buf.append((src_file, src_id, tgt, "TESTS", line))
             return
         self.db.execute(
             "INSERT OR IGNORE INTO edges VALUES(?,?,?,?,?)",
             (src_file, src_id, tgt, "CALLS", line),
         )
-        if is_test_path(src_file):
+        if self.is_test_file(src_file):
             self.db.execute(
                 "INSERT OR IGNORE INTO edges VALUES(?,?,?,?,?)",
                 (src_file, src_id, tgt, "TESTS", line),

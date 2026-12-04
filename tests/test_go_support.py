@@ -208,6 +208,84 @@ def test_go_slices_list_implementors_and_field_readers(tmp_path):
         assert f"{CORE}:MemoryRepo.IDOf" in struct_markdown
 
 
+def test_go_struct_slice_fits_budget_without_pulling_methods(tmp_path):
+    root = tmp_path / "budget"
+    fields = "\n".join(f"\tF{i} int" for i in range(40))
+    readers = "\n\n".join(
+        f"func read{i}(b *Big) int {{ return b.F{i} + b.F{(i + 1) % 40} }}" for i in range(40)
+    )
+    methods = "\n\n".join(
+        f"func (b *Big) Method{i}() int {{\n\treturn b.F{i} * 2\n}}" for i in range(20)
+    )
+    _write(
+        root,
+        {
+            "go.mod": "module example.com/big\n\ngo 1.22\n",
+            "core/big.go": f"""package core
+
+type Big struct {{
+{fields}
+}}
+
+{methods}
+""",
+            "core/readers.go": f"""package core
+
+{readers}
+""",
+        },
+    )
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        result = slice_context(store, ["example.com/big/core:Big"], max_tokens=2000)
+
+    assert result["tokens"] <= 2000
+    target = result["sections"]["target_implementations"]
+    assert [entry["symbol"] for entry in target] == ["example.com/big/core:Big"]
+    text = target[0]["text"]
+    assert "type Big struct" in text
+    # Methods are separate symbols in other ranges; they must not ride along in
+    # the required target or the struct's required definitions.
+    assert "func (b *Big) Method" not in text
+    assert result.get("omitted", {}).get("field_readers", 0) > 0
+
+
+def test_go_test_file_implementors_are_excluded(tmp_path):
+    root = tmp_path / "testimpl"
+    _write(
+        root,
+        {
+            "go.mod": "module example.com/t\n\ngo 1.22\n",
+            "core/repo.go": """package core
+
+type Repository interface {
+	Find(id int) int
+}
+
+type ProdRepo struct{ n int }
+
+func (r *ProdRepo) Find(id int) int { return r.n + id }
+""",
+            "core/repo_test.go": """package core
+
+type testRepo struct{ n int }
+
+func (r *testRepo) Find(id int) int { return r.n - id }
+""",
+        },
+    )
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        result = slice_context(
+            store, ["example.com/t/core:Repository"], max_tokens=4000
+        )
+
+    implementors = {
+        entry["symbol"] for entry in result["sections"].get("implementors", [])
+    }
+    assert implementors == {"example.com/t/core:ProdRepo"}
+
+
 def test_go_extract_file_accepts_explicit_module_path():
     source = (
         b"package solo\n\n"

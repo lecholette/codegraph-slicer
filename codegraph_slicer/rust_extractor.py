@@ -2,6 +2,7 @@
 
 import hashlib
 from pathlib import Path, PurePosixPath
+import re
 import tomllib
 
 from .ast_extractor import Edge, FileAnalysis, Symbol, is_test_path
@@ -318,6 +319,37 @@ def _attribute_marks_test(data: bytes, node) -> bool:
         return False
     text = node_text(data, node)
     return "cfg" in text and "test" in text
+
+
+_CFG_TEST_MOD_RE = re.compile(
+    r"#\[cfg\(\s*test\s*\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;"
+)
+
+
+def cfg_test_module_files(path: str, source: bytes) -> set[str]:
+    """Files a Rust source includes via `#[cfg(test)] mod name;`.
+
+    Tree-sitter extraction is per file, so a helper module declared only for
+    tests looks like production code on its own. Resolve the declaration to
+    `name.rs` or `name/mod.rs` relative to the declaring module so the store can
+    classify it as test code.
+    """
+    try:
+        text = source.decode("utf-8")
+    except UnicodeDecodeError:
+        return set()
+    names = _CFG_TEST_MOD_RE.findall(text)
+    if not names:
+        return set()
+    declaring = PurePosixPath(path)
+    base = declaring.parent
+    if declaring.name not in {"lib.rs", "main.rs", "mod.rs"}:
+        base = base / declaring.stem
+    files: set[str] = set()
+    for name in names:
+        files.add((base / f"{name}.rs").as_posix())
+        files.add((base / name / "mod.rs").as_posix())
+    return files
 
 
 def _param_identity(data: bytes, param):
