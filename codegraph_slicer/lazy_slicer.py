@@ -36,6 +36,7 @@ from .store import (
 )
 
 _JAVA_ROOT_MARKERS = ("src/main/java/", "src/test/java/", "src/", "app/", "java/")
+_CS_ROOT_MARKERS = ("src/", "app/")
 
 
 def _find_repo_files_index(provider: SourceProvider) -> dict[str, list[str]]:
@@ -46,11 +47,13 @@ def _find_repo_files_index(provider: SourceProvider) -> dict[str, list[str]]:
     return by_suffix
 
 
-def _resolve_head_to_path(provider: SourceProvider, head: str) -> str | None:
-    """Resolve a dotted module/class head (e.g. pkg.mod or com.acme.Service) against provider."""
-    if not head or "/" in head or "\\" in head:
-        return None
-    rel_mod = head.replace(".", "/")
+def _tail_matches(paths, tail: str) -> list[str]:
+    """Paths that are ``tail`` or end in ``/tail``."""
+    return [p for p in paths if p == tail or p.endswith("/" + tail)]
+
+
+def _script_module_file(provider: SourceProvider, rel_mod: str) -> str | None:
+    """Python module or package, or TS/JS module or index file, at or under src/."""
     for pfx in ("", "src/"):
         for suffix in (".py", "/__init__.py"):
             cand = pfx + rel_mod + suffix
@@ -60,13 +63,39 @@ def _resolve_head_to_path(provider: SourceProvider, head: str) -> str | None:
             for cand in (pfx + rel_mod + ext, pfx + rel_mod + f"/index{ext}"):
                 if provider.file_exists(cand):
                     return cand
-    for pfx in (*_JAVA_ROOT_MARKERS, ""):
-        cand = f"{pfx}{rel_mod}.java"
+    return None
+
+
+def _class_head_file(
+    provider: SourceProvider, rel_mod: str, ext: str, roots: tuple[str, ...], *, lone_leaf_wins: bool = False
+) -> str | None:
+    """File of a class named by its package path: under a source root, else the
+    one file anywhere ending in that path; with ``lone_leaf_wins``, else the one
+    file named after the class (a C# namespace need not mirror folders)."""
+    for pfx in (*roots, ""):
+        cand = f"{pfx}{rel_mod}{ext}"
         if provider.file_exists(cand):
             return cand
-    java_tail = f"{rel_mod}.java"
-    matches = [p for p in provider.list_files() if p == java_tail or p.endswith("/" + java_tail)]
-    return matches[0] if len(matches) == 1 else None
+    files = provider.list_files()
+    matches = _tail_matches(files, rel_mod + ext)
+    if len(matches) == 1:
+        return matches[0]
+    if not lone_leaf_wins:
+        return None
+    leaf_matches = _tail_matches(files, rel_mod.rsplit("/", 1)[-1] + ext)
+    return leaf_matches[0] if len(leaf_matches) == 1 else None
+
+
+def _resolve_head_to_path(provider: SourceProvider, head: str) -> str | None:
+    """Resolve a dotted module/class head (e.g. pkg.mod or com.acme.Service) against provider."""
+    if not head or "/" in head or "\\" in head:
+        return None
+    rel_mod = head.replace(".", "/")
+    return (
+        _script_module_file(provider, rel_mod)
+        or _class_head_file(provider, rel_mod, ".java", _JAVA_ROOT_MARKERS)
+        or _class_head_file(provider, rel_mod, ".cs", _CS_ROOT_MARKERS, lone_leaf_wins=True)
+    )
 
 
 def _anchor_seed_info(provider: SourceProvider, anchor: str) -> tuple[str | None, str]:
@@ -120,6 +149,72 @@ def _java_source_prefixes(seed_paths: list[str]) -> list[str]:
     return prefixes
 
 
+def _target_module(target: str, from_file: str) -> str:
+    """Dotted module a raw call target names. A Java/C# ``pkg|Outer.member``
+    target names class ``pkg.Outer``, whose file is ``Outer.java``/``Outer.cs``."""
+    clean = target.split(MODULE_END, 1)[0].split(":", 1)[0].strip()
+    if not (from_file.endswith((".java", ".cs")) and MODULE_END in target):
+        return clean
+    head_ident = target.split(MODULE_END, 1)[1].split(":", 1)[0].strip().split(".", 1)[0]
+    if not head_ident[:1].isupper():
+        return clean
+    pkg_prefix = clean.rpartition(".")[0]
+    return f"{pkg_prefix}.{head_ident}" if pkg_prefix else head_ident
+
+
+def _class_target_file(
+    provider: SourceProvider,
+    dotted: str,
+    ext: str,
+    prefixes,
+    files_by_name: dict[str, list[str]],
+    *,
+    lone_leaf_wins: bool = False,
+) -> str | None:
+    """File declaring class ``A.B.C``: ``A/B/C<ext>``, else the outer class's
+    ``A/B<ext>`` for a nested type; under a source prefix, else any file ending
+    in that path, else (with ``lone_leaf_wins``) the one file named after it."""
+    parts = dotted.split(".")
+    for depth in (len(parts), max(1, len(parts) - 1)):
+        rel_tail = "/".join(parts[:depth]) + ext
+        for pfx in prefixes:
+            if provider.file_exists(pfx + rel_tail):
+                return pfx + rel_tail
+        cands = files_by_name.get(parts[depth - 1] + ext, [])
+        matches = _tail_matches(cands, rel_tail)
+        if matches:
+            return matches[0]
+        if lone_leaf_wins and len(cands) == 1:
+            return cands[0]
+    return None
+
+
+def _python_target_file(provider: SourceProvider, clean: str, from_file: str) -> str | None:
+    rel_mod = clean.replace(".", "/")
+    prefixes = ["", "src/"]
+    if "/src/" in from_file:
+        prefixes.insert(0, from_file.split("/src/", 1)[0] + "/src/")
+    for pfx in prefixes:
+        for suffix in (".py", "/__init__.py"):
+            cand = pfx + rel_mod + suffix
+            if provider.file_exists(cand):
+                return cand
+    return None
+
+
+def _script_target_file(provider: SourceProvider, clean: str, from_file: str) -> str | None:
+    base_dir = PurePosixPath(from_file).parent
+    if clean.startswith("."):
+        joined = PurePosixPath(os.path.normpath((base_dir / clean).as_posix())).as_posix()
+    else:
+        joined = clean.replace(".", "/")
+    for ext in ("", *TS_JS_EXTENSIONS, *(f"/index{e}" for e in TS_JS_EXTENSIONS)):
+        cand = joined + ext
+        if provider.file_exists(cand):
+            return cand
+    return None
+
+
 def _resolve_target_to_paths(
     provider: SourceProvider,
     target: str,
@@ -127,55 +222,19 @@ def _resolve_target_to_paths(
     java_prefixes: list[str],
     files_by_name: dict[str, list[str]],
 ) -> list[str]:
-    clean = target.split(MODULE_END, 1)[0].split(":", 1)[0].strip()
-    if from_file.endswith(".java") and MODULE_END in target:
-        sym_tail = target.split(MODULE_END, 1)[1].split(":", 1)[0].strip()
-        head_ident = sym_tail.split(".", 1)[0]
-        if head_ident[:1].isupper():
-            pkg_prefix = clean.rpartition(".")[0]
-            clean = f"{pkg_prefix}.{head_ident}" if pkg_prefix else head_ident
+    clean = _target_module(target, from_file)
     if not clean or clean.startswith("?"):
         return []
-    found: list[str] = []
+    hit = None
     if from_file.endswith(".java"):
-        parts = clean.split(".")
-        # Try ClassName.java or outer class if Member.Class
-        for depth in (len(parts), max(1, len(parts) - 1)):
-            sub = parts[:depth]
-            rel_tail = "/".join(sub) + ".java"
-            for pfx in java_prefixes:
-                cand = pfx + rel_tail
-                if provider.file_exists(cand):
-                    found.append(cand)
-                    return found
-            leaf_name = sub[-1] + ".java"
-            for cand in files_by_name.get(leaf_name, ()):
-                if cand.endswith("/" + rel_tail) or cand == rel_tail:
-                    found.append(cand)
-                    return found
+        hit = _class_target_file(provider, clean, ".java", java_prefixes, files_by_name)
+    elif from_file.endswith(".cs"):
+        hit = _class_target_file(provider, clean, ".cs", (*_CS_ROOT_MARKERS, ""), files_by_name, lone_leaf_wins=True)
     elif from_file.endswith(".py"):
-        rel_mod = clean.replace(".", "/")
-        prefixes = ["", "src/"]
-        if "/src/" in from_file:
-            prefixes.insert(0, from_file.split("/src/", 1)[0] + "/src/")
-        for pfx in prefixes:
-            for suffix in (".py", "/__init__.py"):
-                cand = pfx + rel_mod + suffix
-                if provider.file_exists(cand):
-                    found.append(cand)
-                    return found
+        hit = _python_target_file(provider, clean, from_file)
     elif from_file.endswith(TS_JS_EXTENSIONS):
-        base_dir = PurePosixPath(from_file).parent
-        if clean.startswith("."):
-            joined = PurePosixPath(os.path.normpath((base_dir / clean).as_posix())).as_posix()
-        else:
-            joined = clean.replace(".", "/")
-        for ext in ("", *TS_JS_EXTENSIONS, *(f"/index{e}" for e in TS_JS_EXTENSIONS)):
-            cand = joined + ext
-            if provider.file_exists(cand):
-                found.append(cand)
-                return found
-    return found
+        hit = _script_target_file(provider, clean, from_file)
+    return [hit] if hit else []
 
 
 def _populate_lazy_store(
@@ -214,7 +273,7 @@ def _populate_lazy_store(
     if not seed_paths:
         raise CodeGraphError(f"could not locate any seed files for anchors: {anchors!r}")
 
-    files_by_name = _find_repo_files_index(provider) if any(p.endswith(".java") for p in seed_paths) else {}
+    files_by_name = _find_repo_files_index(provider) if any(p.endswith((".java", ".cs")) for p in seed_paths) else {}
     java_prefixes = _java_source_prefixes(seed_paths)
 
     tsconfig_bytes = _read_ts_or_js_config_from_provider(provider)

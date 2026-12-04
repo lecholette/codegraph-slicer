@@ -41,7 +41,7 @@ class _NoDBStore:
 
 
 def test_version_and_scale_guard_helpers() -> None:
-    assert __version__ == "0.3.15"
+    assert __version__ == "0.3.17"
     assert parse_tsconfig_paths(b"not-json") == {}
     assert parse_tsconfig_paths(b"[]") == {}
     assert parse_tsconfig_paths(b'{"compilerOptions": {"baseUrl": "src", "paths": {"@/*": ["app/*"]}}}') == {"@/*": "src/app/*"}
@@ -649,3 +649,13 @@ def test_compact_method_condensation_and_ts_cache_fallback():
 
 
 
+
+
+def test_cli_version_flag_reports_package_version(capsys):
+    import pytest
+    from codegraph_slicer import __version__
+    from codegraph_slicer.cli import main
+
+    with pytest.raises(SystemExit):
+        main(["--version"])
+    assert capsys.readouterr().out.strip() == f"codegraph-slicer {__version__}"

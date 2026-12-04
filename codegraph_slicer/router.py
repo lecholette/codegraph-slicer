@@ -11,11 +11,11 @@ from .ast_extractor import is_test_path
 from .store import GraphStore
 
 PATH_TOKEN_RE = re.compile(
-    r"(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.(?:py|ts|tsx|js|jsx|java)\b"
-    r"|\b[A-Za-z0-9_.-]+\.(?:py|ts|tsx|js|jsx|java)\b"
+    r"(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.(?:py|ts|tsx|js|jsx|java|cs)\b"
+    r"|\b[A-Za-z0-9_.-]+\.(?:py|ts|tsx|js|jsx|java|cs)\b"
 )
 QUALIFIED_ANCHOR_RE = re.compile(
-    r"\b([A-Za-z0-9_./-]+\.(?:py|ts|tsx|js|jsx|java)):([A-Za-z_][A-Za-z0-9_.]*)\b"
+    r"\b([A-Za-z0-9_./-]+\.(?:py|ts|tsx|js|jsx|java|cs)):([A-Za-z_][A-Za-z0-9_.]*)\b"
 )
 BACKTICK_IDENT_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_.]*)`")
 DOTTED_IDENT_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_.]*)\b")

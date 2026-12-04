@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import xml.sax.saxutils as _saxutils
 
+from codegraph_slicer import __version__
 from .ast_extractor import CodeGraphError, CodeGraphParseError, is_test_path
 from .delta import compute_delta, project_delta_v2, summarize_delta
 from .flow import FlowBudgetExceeded, FlowQueryError, UnsupportedFlowError, compact_flow_result
@@ -51,6 +52,8 @@ def _hybrid_text(value: object) -> str:
 
 
 def _fence_lang(path: str) -> str:
+    if path.endswith(".cs"):
+        return "csharp"
     if path.endswith(".tsx"):
         return "tsx"
     if path.endswith(".jsx"):
@@ -629,6 +632,8 @@ def _file_language(path: str, default: str = "javascript") -> str:
         return "java"
     if path.endswith(".go"):
         return "go"
+    if path.endswith(".cs"):
+        return "csharp"
     if path.endswith((".ts", ".tsx")):
         return "typescript"
     if path.endswith(".rs"):
@@ -998,7 +1003,7 @@ def main(argv=None):
         epilog=f"Full cookbook and limitations: {Path(__file__).resolve().parent.parent / 'HELP.md'}",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--version", action="version", version="%(prog)s 0.3.15")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sync = sub.add_parser(
         "sync",
@@ -1064,6 +1069,7 @@ def main(argv=None):
     slicing.add_argument("anchors", nargs="+", help="symbol, module, or path/line anchor")
     slicing.add_argument("--max-tokens", type=int, default=8000, help="estimated context budget (default: 8000)")
     slicing.add_argument("--outline", action="store_true", help="emit a versioned, body-free entity graph")
+    slicing.add_argument("--outline-on-overflow", action="store_true", help="fall back to --outline if target definitions exceed --max-tokens")
     slicing.add_argument("--include-imports", action="store_true", help="include module and import hops in an outline")
     slicing.add_argument("--include-callee-bodies", action="store_true", help="include optional callee implementations (default: disabled)")
     slicing.add_argument("--target-mode", choices=("full", "skeleton"), default="full", help="target implementation detail level (default: full)")
@@ -1162,8 +1168,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.cmd == "delta" and args.edge_sample_limit is not None and args.edge_sample_limit < 1:
         parser.error("--edge-sample-limit must be at least 1")
-    if args.cmd == "slice" and args.include_imports and not args.outline:
-        parser.error("--include-imports requires --outline")
+    if args.cmd == "slice" and args.include_imports and not (args.outline or args.outline_on_overflow):
+        parser.error("--include-imports requires --outline or --outline-on-overflow")
     if args.cmd == "slice":
         if args.no_cache and args.refresh_cache:
             parser.error("--no-cache cannot be combined with --refresh-cache")
@@ -1286,20 +1292,38 @@ def main(argv=None):
                         provider=provider,
                     )
                 else:
-                    result = lazy_slice_context(
-                        args.root,
-                        args.anchors,
-                        args.max_tokens,
-                        args.include_callee_bodies,
-                        max_files=args.max_files,
-                        max_hops=args.max_hops,
-                        include_callers=not args.no_callers,
-                        render_estimator=_render_budget_estimator(args.format),
-                        target_mode=args.target_mode,
-                        dedup_session=args.dedup_session_id or args.dedup_session,
-                        contracts=True if args.contracts else None,
-                        provider=provider,
-                    )
+                    try:
+                        result = lazy_slice_context(
+                            args.root,
+                            args.anchors,
+                            args.max_tokens,
+                            args.include_callee_bodies,
+                            max_files=args.max_files,
+                            max_hops=args.max_hops,
+                            include_callers=not args.no_callers,
+                            render_estimator=_render_budget_estimator(args.format),
+                            target_mode=args.target_mode,
+                            dedup_session=args.dedup_session_id or args.dedup_session,
+                            contracts=True if args.contracts else None,
+                            provider=provider,
+                        )
+                    except RequiredAnchorOverflow as full_overflow:
+                        if not args.outline_on_overflow:
+                            raise
+                        try:
+                            result = lazy_slice_outline(
+                                args.root,
+                                args.anchors,
+                                args.max_tokens,
+                                include_imports=args.include_imports,
+                                max_files=args.max_files,
+                                max_hops=args.max_hops,
+                                include_callers=not args.no_callers,
+                                render_estimator=_render_budget_estimator(args.format),
+                                provider=provider,
+                            )
+                        except RequiredAnchorOverflow:
+                            raise full_overflow
             else:
                 if args.cmd == "slice" and not args.db:
                     raise CodeGraphError("slice requires --db, --root, or --repo")
@@ -1385,14 +1409,26 @@ def main(argv=None):
                             render_estimator=_render_budget_estimator(args.format),
                         )
                     else:
-                        result = slice_context(
-                            store, args.anchors, args.max_tokens, args.include_callee_bodies,
-                            database=args.db,
-                            render_estimator=_render_budget_estimator(args.format),
-                            target_mode=args.target_mode,
-                            dedup_session=args.dedup_session_id or args.dedup_session,
-                            contracts=True if args.contracts else None,
-                        )
+                        try:
+                            result = slice_context(
+                                store, args.anchors, args.max_tokens, args.include_callee_bodies,
+                                database=args.db,
+                                render_estimator=_render_budget_estimator(args.format),
+                                target_mode=args.target_mode,
+                                dedup_session=args.dedup_session_id or args.dedup_session,
+                                contracts=True if args.contracts else None,
+                            )
+                        except RequiredAnchorOverflow as full_overflow:
+                            if not getattr(args, "outline_on_overflow", False):
+                                raise
+                            try:
+                                result = build_slice_outline(
+                                    store, args.anchors, args.max_tokens,
+                                    include_imports=args.include_imports,
+                                    render_estimator=_render_budget_estimator(args.format),
+                                )
+                            except RequiredAnchorOverflow:
+                                raise full_overflow
         if args.format == "markdown":
             rendered = _markdown(result)
         elif args.format in ("xml", "hybrid"):

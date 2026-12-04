@@ -20,9 +20,10 @@ from .ast_extractor import (
 )
 from .data_contracts import extract_slice_data_contracts
 from .treesitter_support import node_text, parser_for, scoped_descendants
+from .csharp_extractor import _CS_TYPE_NODES
 from .ts_extractor import _TS_FUNCTION_NODES, _TS_TYPE_NODES
 
-_BRACE_LANG_EXTS = (".java", *TS_JS_EXTENSIONS)
+_BRACE_LANG_EXTS = (".java", ".cs", *TS_JS_EXTENSIONS)
 _BARREL_INDEX_NAMES = (
     "index.ts",
     "index.tsx",
@@ -250,7 +251,7 @@ def _anchor(store, anchor):
         java_cls = path.rsplit(".", 1)[-1]
         java_cand = f"{path}:{java_cls}.{target}"
         java_rows = store.rows(
-            "SELECT * FROM symbols WHERE symbol_id=? AND file_path LIKE '%.java'",
+            "SELECT * FROM symbols WHERE symbol_id=? AND (file_path LIKE '%.java' OR file_path LIKE '%.cs')",
             (java_cand,),
         )
         if java_rows:
@@ -259,7 +260,7 @@ def _anchor(store, anchor):
         java_cls = anchor.rsplit(".", 1)[-1]
         java_cand = f"{anchor}:{java_cls}"
         java_rows = store.rows(
-            "SELECT * FROM symbols WHERE symbol_id=? AND file_path LIKE '%.java'",
+            "SELECT * FROM symbols WHERE symbol_id=? AND (file_path LIKE '%.java' OR file_path LIKE '%.cs')",
             (java_cand,),
         )
         if java_rows:
@@ -269,7 +270,7 @@ def _anchor(store, anchor):
             outer_cls = cls_fqcn.rsplit(".", 1)[-1]
             java_method_cand = f"{cls_fqcn}:{outer_cls}.{member}"
             java_m_rows = store.rows(
-                "SELECT * FROM symbols WHERE symbol_id=? AND file_path LIKE '%.java'",
+                "SELECT * FROM symbols WHERE symbol_id=? AND (file_path LIKE '%.java' OR file_path LIKE '%.cs')",
                 (java_method_cand,),
             )
             if java_m_rows:
@@ -1379,7 +1380,7 @@ def _select_compact_methods(
         if _is_priority_compact_method(m, ctor_names, referenced_names, target_self_attrs)
     ]
     is_java_all = (
-        row["file_path"].endswith(".java")
+        row["file_path"].endswith((".java", ".cs"))
         and not referenced_names
         and len(candidate_methods) <= 18
     )
@@ -1490,7 +1491,7 @@ def _build_type_summaries(
                    AND qualname GLOB ? ORDER BY start_line, symbol_id""",
                 (row["file_path"], f"{row['qualname']}.*"),
             )
-            if row["file_path"].endswith(".java")
+            if row["file_path"].endswith((".java", ".cs"))
             else []
         )
         if row["file_path"].endswith(_BRACE_LANG_EXTS):
@@ -2710,18 +2711,25 @@ def _slice_context_in_snapshot(
             return True
         return False
 
-    def _extract_outer_return_hint(body: str) -> str | None:
-        p = parser_for("tsx")
+    def _extract_outer_return_hint(body: str, file_path: str = "") -> str | None:
+        is_cs = file_path.endswith(".cs")
+        p = parser_for("c_sharp" if is_cs else "tsx")
+        block_type = "block" if is_cs else "statement_block"
+        skip = (
+            {*_CS_TYPE_NODES, "local_function_statement", "lambda_expression", "anonymous_method_expression"}
+            if is_cs
+            else {*_TS_TYPE_NODES, *_TS_FUNCTION_NODES}
+        )
         data = body.encode("utf-8")
         root = p.parse(data).root_node
         if root.has_error:
             data = f"class _ {{\n{body}\n}}".encode("utf-8")
             root = p.parse(data).root_node
-        fbody = next((d for d in scoped_descendants(root, set()) if d.type == "statement_block"), None)
+        fbody = next((d for d in scoped_descendants(root, set()) if d.type == block_type), None)
         if fbody is None:
             return None
         last_ret = None
-        for d in scoped_descendants(fbody, {*_TS_TYPE_NODES, *_TS_FUNCTION_NODES}):
+        for d in scoped_descendants(fbody, skip):
             if d.type == "return_statement":
                 s_ln = node_text(data, d).splitlines()[0][6:].strip()
                 if s_ln not in {"", ";", "null;", "true;", "false;", "0;"}:
@@ -2741,7 +2749,7 @@ def _slice_context_in_snapshot(
                         store, cand_row, comment_pfx, indent="    ", cache=contract_cache
                     )
                 )
-            ret_expr = _extract_outer_return_hint(cand_row["body"])
+            ret_expr = _extract_outer_return_hint(cand_row["body"], cand_row["file_path"])
             if ret_expr:
                 extra_lines.append(f"    {comment_pfx} returns: {ret_expr}")
             if extra_lines:

@@ -63,7 +63,7 @@ class FileAnalysis:
 # The import system, not attribute lookup on `pkg`, finds the part before it.
 MODULE_END = "|"
 TS_JS_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
-SUPPORTED_EXTENSIONS = (".py", ".java", ".go", *TS_JS_EXTENSIONS, ".rs")
+SUPPORTED_EXTENSIONS = (".py", ".java", ".cs", ".go", *TS_JS_EXTENSIONS, ".rs")
 RUST_EXTENSIONS = (".rs",)
 _EXCLUDED_SUFFIXES = (".d.ts", ".min.js", ".bundle.js")
 _TS_JS_TEST_SUFFIXES = tuple(
@@ -75,20 +75,39 @@ def is_supported_source_path(path: str) -> bool:
     return path.endswith(SUPPORTED_EXTENSIONS) and not path.endswith(_EXCLUDED_SUFFIXES)
 
 
+def _is_java_test_path(dirs: list[str], name: str) -> bool:
+    """Maven/Gradle convention: a test folder or ``*-test`` module, or a
+    ``*Test``/``*Tests``/``*IT``/``Test*`` class file."""
+    return (
+        any(part in {"test", "tests"} or part.endswith(("-test", "-tests")) for part in dirs)
+        or name.endswith(("Test.java", "Tests.java", "IT.java"))
+        or name.startswith("Test")
+    )
+
+
+def _is_csharp_test_path(dirs: list[str], name: str) -> bool:
+    """.NET convention: a test folder or test project (``Foo.Tests``), or a
+    ``*Test.cs``/``*Tests.cs``/``*Spec.cs``/``Test*`` file."""
+    return (
+        any(
+            part in {"test", "tests", "Test", "Tests"}
+            or part.endswith((".Tests", ".Test", ".UnitTests", ".IntegrationTests", "-test", "-tests"))
+            for part in dirs
+        )
+        or name.endswith(("Test.cs", "Tests.cs", "Spec.cs"))
+        or name.startswith("Test")
+    )
+
+
 def is_test_path(path: str) -> bool:
     parts = path.replace("\\", "/").split("/")
     name = parts[-1]
     if path.endswith(".py"):
         return any(part == "tests" for part in parts) or name.startswith("test_")
     if path.endswith(".java"):
-        return (
-            any(
-                part in {"test", "tests"} or part.endswith(("-test", "-tests"))
-                for part in parts[:-1]
-            )
-            or name.endswith(("Test.java", "Tests.java", "IT.java"))
-            or name.startswith("Test")
-        )
+        return _is_java_test_path(parts[:-1], name)
+    if path.endswith(".cs"):
+        return _is_csharp_test_path(parts[:-1], name)
     if path.endswith(TS_JS_EXTENSIONS):
         return (
             any(part in {"test", "tests", "__tests__", "spec", "specs"} for part in parts[:-1])
@@ -380,8 +399,15 @@ def _dispatch_rust(path, source, source_root, path_aliases, go_module, root):
     return extract_rust_file(path, source, source_root, root)
 
 
+def _dispatch_csharp(path, source, source_root, path_aliases, go_module, root):
+    from .csharp_extractor import extract_csharp_file
+
+    return extract_csharp_file(path, source, source_root)
+
+
 _EXTENSION_EXTRACTORS = {
     ".rs": _dispatch_rust,
+    ".cs": _dispatch_csharp,
     ".java": _dispatch_java,
     ".go": _dispatch_go,
     **{ext: _dispatch_ts_js for ext in TS_JS_EXTENSIONS},
