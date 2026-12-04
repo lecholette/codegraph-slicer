@@ -247,7 +247,14 @@ type Big struct {{
     # Methods are separate symbols in other ranges; they must not ride along in
     # the required target or the struct's required definitions.
     assert "func (b *Big) Method" not in text
-    assert result.get("omitted", {}).get("field_readers", 0) > 0
+    # Reader identities are the recall we care about; compacting them to ids
+    # must fit the budget without dropping any reader group (this supersedes
+    # the old drop-largest-first fitting order).
+    assert result.get("omitted", {}).get("field_readers", 0) == 0
+    reader_text = "\n".join(
+        entry["text"] for entry in result["sections"].get("field_readers", [])
+    )
+    assert all(f"<- example.com/big/core:read{i}" in reader_text for i in range(40))
 
 
 def test_go_test_file_implementors_are_excluded(tmp_path):

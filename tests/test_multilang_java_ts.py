@@ -1795,3 +1795,67 @@ def test_typescript_field_reads_indexed_and_sliced(tmp_path):
     assert "Widget.reset" not in field_text
     class_text = class_slice["sections"]["field_readers"][0]["text"]
     assert class_text == field_text
+
+
+def test_java_class_slice_keeps_all_field_reader_ids_at_tight_budget(tmp_path):
+    root = tmp_path / "wide_readers"
+    fields = "\n".join(f"    private int field{i};" for i in range(10))
+    methods = "\n\n".join(
+        (
+            f"    public int reader{i}_0() {{\n"
+            f"        if (field{i} > 0) {{\n"
+            f"            return field{i};\n"
+            f"        }}\n"
+            f"        return field{i} + 1;\n"
+            f"    }}"
+            if j == 0
+            else f"    public int reader{i}_{j}() {{ return field{i}; }}"
+        )
+        for i in range(10)
+        for j in range(3)
+    )
+    _write(
+        root,
+        {
+            "src/main/java/pkg/Wide.java": (
+                f"package pkg;\n\npublic class Wide {{\n{fields}\n\n{methods}\n}}\n"
+            )
+        },
+    )
+    expected = {
+        f"pkg.Wide:Wide.reader{i}_{j}" for i in range(10) for j in range(3)
+    }
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        result = slice_context(store, ["pkg.Wide:Wide"], max_tokens=1000)
+
+    from codegraph_slicer.cli import render_markdown_report, render_xml_report
+
+    assert result["tokens"] <= 1000
+    assert result.get("omitted", {}).get("field_readers", 0) == 0
+
+    texts = [entry["text"] for entry in result["sections"]["field_readers"]]
+    listed = {
+        line.strip()[3:].split(" (", 1)[0]
+        for text in texts
+        for line in text.splitlines()
+        if line.strip().startswith("<- ")
+    }
+    assert listed == expected
+    # Compacted form carries reader ids and dedupes repeated reads; it drops
+    # source locations, signatures, and the field's own declaration lines.
+    first = result["sections"]["field_readers"][0]["text"]
+    assert first.splitlines() == [
+        "<- pkg.Wide:Wide.reader0_0 (x3)",
+        "<- pkg.Wide:Wide.reader0_1",
+        "<- pkg.Wide:Wide.reader0_2",
+    ]
+    assert "src/main/java" not in "\n".join(texts)
+    assert "public int reader" not in "\n".join(texts)
+
+    for rendered in (
+        render_markdown_report(result),
+        render_xml_report(result),
+        json.dumps(result),
+    ):
+        assert all(reader in rendered for reader in expected)

@@ -2201,8 +2201,47 @@ def _condense_or_drop_depth2_types(
     return required
 
 
+def _compact_field_reader_text(text: str) -> str:
+    """Collapse a verbose field-readers entry to reader ids only.
+
+    Verbose entries start with the field's ``file:start-end`` and signature, then
+    one ``<- symbol (file:line) :: signature`` line per read edge. Reader identity
+    is what callers need; the locations and signatures are what make a class with
+    many fields overflow. Repeated reads by the same symbol collapse to one line
+    with a count, e.g. ``<- pkg:Class.method (x3)``.
+    """
+    if " :: " not in text:
+        return text
+    counts: dict[str, int] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("<- "):
+            continue
+        symbol = stripped[3:].split(" (", 1)[0].strip()
+        if symbol:
+            counts[symbol] = counts.get(symbol, 0) + 1
+    if not counts:
+        return text
+    return "\n".join(
+        f"<- {symbol} (x{count})" if count > 1 else f"<- {symbol}"
+        for symbol, count in counts.items()
+    )
+
+
+def _compact_field_readers_for_budget(sections, result_fn, required, max_tokens):
+    """Shrink field-reader groups to reader ids before any group is dropped."""
+    entries = sections.get("field_readers", [])
+    changed = False
+    for entry in entries:
+        compact = _compact_field_reader_text(entry["text"])
+        if compact != entry["text"]:
+            entry["text"] = compact
+            changed = True
+    return result_fn() if changed else required
+
+
 def _drop_field_readers_for_budget(sections, result_fn, required, max_tokens):
-    """Field readers are enrichment; drop the largest groups before failing the anchor."""
+    """Last resort: drop whole reader groups only after compaction cannot fit."""
     entries = sorted(
         sections.get("field_readers", []), key=lambda e: (-len(e["text"]), e["symbol"])
     )
@@ -2247,13 +2286,18 @@ def _fit_required_sections(
 ):
     if len(chosen) != 1 or required["tokens"] <= max_tokens:
         return required
-    required = _drop_field_readers_for_budget(
+    required = _compact_field_readers_for_budget(
         sections, result_fn, required, max_tokens
     )
     if required["tokens"] <= max_tokens:
         return required
-    return _condense_types_for_budget(
+    required = _condense_types_for_budget(
         sections, types, type_depths, item_fn, result_fn, required, max_tokens
+    )
+    if required["tokens"] <= max_tokens:
+        return required
+    return _drop_field_readers_for_budget(
+        sections, result_fn, required, max_tokens
     )
 
 
