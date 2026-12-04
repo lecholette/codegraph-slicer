@@ -19,6 +19,7 @@ Install the CLI and bundled skill, and your agent automatically checks repositor
 - [Installation & Agent Skill Setup](#installation--agent-skill-setup)
 - [How Your Agent Uses the Skill](#how-your-agent-uses-the-skill)
 - [The Basic CLI Workflow](#the-basic-cli-workflow)
+- [Using codegraph-slicer and datagraph-slicer Together](#using-codegraph-slicer-and-datagraph-slicer-together)
 - [Benchmark Results (`v0.3.11`)](#benchmark-results-v0311)
 - [When Something Goes Wrong](#when-something-goes-wrong)
 - [What's Inside](#whats-inside)
@@ -338,6 +339,60 @@ codegraph-slicer sync . --db /tmp/head.sqlite
 codegraph-slicer delta --base-db "$GRAPH" --head-db /tmp/head.sqlite \
   --forbid-import com.enterprise.runtime com.enterprise.execution --max-tokens 8000
 ```
+
+---
+
+## Using codegraph-slicer and datagraph-slicer Together
+
+A lot of data bugs have two halves: the application code that runs a query, and the warehouse model it reads. [`codegraph-slicer`](https://github.com/lecholette/codegraph-slicer) indexes the code (Python, Java, TypeScript, JavaScript). [`datagraph-slicer`](https://github.com/lecholette/datagraph-slicer) indexes the warehouse (`dbt` models, SQL, `DDL.csv`, Snowflake Semantic Views, Cortex Analyst YAML). Use both when a change crosses that line, for example renaming or retyping a column, changing a model's grain, deprecating a table, or tracing a wrong number in an API response back to its source.
+
+### Why you need both
+
+The link between the two graphs is the table or model name. Neither tool follows it.
+
+- `codegraph-slicer` doesn't parse SQL inside string literals. `conn.execute("SELECT ... FROM fct_orders")` shows up only as an unresolved `?conn.execute(...)` diagnostic, and `route --prompt "change fct_orders"` returns no anchors.
+- `datagraph-slicer impact` stops at `dbt` models, Semantic Views, Cortex Agents, and BI exposures. It doesn't see application code.
+
+Run only one and you see half the blast radius. We checked this on a small repo where one Python function queries a `dbt` model: each tool reported its own side and missed the other.
+
+### How to use them together
+
+Keep two databases (the schemas are different) and sync both from the same repo root so paths line up:
+
+```bash
+export CODEGRAPH_DB="$(mktemp -d)/code.sqlite" DATAGRAPH_DB="$(mktemp -d)/data.sqlite"
+codegraph-slicer sync . --db "$CODEGRAPH_DB"
+datagraph-slicer sync . --db "$DATAGRAPH_DB"
+```
+
+**Data → code** (a table, model, or column is changing):
+
+```bash
+# Warehouse side: downstream models, Semantic Views, agents, liveboards
+datagraph-slicer impact fct_orders --db "$DATAGRAPH_DB"
+
+# The bridge: find the code that names the table (also try the schema-qualified name and any ORM class)
+grep -rnw 'fct_orders' --include='*.py' --include='*.java' --include='*.ts' --include='*.js' .
+
+# Code side: pass every enclosing function from the grep to one slice to get its callers
+codegraph-slicer slice --db "$CODEGRAPH_DB" --outline --format hybrid app/revenue.py:load_revenue
+```
+
+**Code → data** (a function issues SQL and you need to know what it really reads):
+
+```bash
+codegraph-slicer slice --db "$CODEGRAPH_DB" app/revenue.py:load_revenue --format xml
+datagraph-slicer slice fct_orders --db "$DATAGRAPH_DB" --format xml        # grain, keys, invariants, model SQL
+datagraph-slicer flow fct_orders.amount --direction backward --db "$DATAGRAPH_DB"   # where the column comes from
+```
+
+**Pull requests that touch both sides:** run `codegraph-slicer delta` for code structure and `datagraph-slicer delta --base origin/main --head HEAD --workspace . --fail-on breaking` for metric drift, dropped filters, and PII. Neither covers the other's side.
+
+### Limits
+
+The grep step is the weak link. It misses SQL built at runtime, ORMs that derive table names, and views that wrap the table under another name. An empty grep doesn't prove that no code depends on the table, so say so when you cite the result.
+
+Both agent skills ([`codegraph-slicer`](https://github.com/lecholette/codegraph-slicer/blob/main/.claude/skills/codegraph-slicer/SKILL.md), [`datagraph-slicer`](https://github.com/lecholette/datagraph-slicer/blob/main/.claude/skills/datagraph-slicer/SKILL.md)) describe this hand-off, so an agent with both installed will use it without being told.
 
 ---
 
