@@ -43,6 +43,8 @@ _PARALLEL_THRESHOLD = 64
 # Identity recorded in skipped_files for a symlinked source excluded under
 # --skip-unparseable. The target is never read, so the identity is a fixed marker.
 _SKIPPED_SYMLINK_IDENTITY = "symlink:refused"
+# A C# project file: `global using` directives apply within its directory tree.
+_CSPROJ_EXT = ".csproj"
 
 
 def _default_jobs(jobs: int | None = None) -> int:
@@ -244,16 +246,55 @@ def _receiver_classes(owner_sid: str | None, symbols, return_types) -> list:
     return return_types.get(owner_sid or "", [])
 
 
+class _CsNamespaceScope:
+    """Where a C# file sees extension methods: the namespaces it declares and
+    their enclosing ones, its `using` namespaces and `using static` classes
+    (global usings included), and the global namespace."""
+
+    def __init__(self, wildcard_imports, aliases):
+        self.wildcard_imports = wildcard_imports
+        self.aliases = aliases
+        self._own: dict[str, set[str]] | None = None
+        self._memo: dict[str, frozenset[str]] = {}
+
+    def _own_namespaces(self) -> dict[str, set[str]]:
+        # A namespace binds `{ns}.{Type}` to each type declared in it, so a
+        # file declares the imported namespaces that bind one of its types.
+        if self._own is None:
+            self._own = defaultdict(set)
+            for key, val in self.aliases.items():
+                ns, mod = key.rpartition(".")[0], val.partition(":")[0]
+                if ns in self.wildcard_imports.get(mod, ()):
+                    self._own[mod].add(ns)
+        return self._own
+
+    def _scopes(self, module: str) -> frozenset[str]:
+        if module not in self._memo:
+            own = self._own_namespaces().get(module, ())
+            enclosing = {ns.rsplit(".", i)[0] for ns in own for i in range(1, ns.count(".") + 1)}
+            self._memo[module] = frozenset({*self.wildcard_imports.get(module, ()), *enclosing, "__default_ns__"})
+        return self._memo[module]
+
+    def sees(self, module: str, ext_sid: str) -> bool:
+        cls_sid = ext_sid.rpartition(".")[0]
+        cls_name = cls_sid.rpartition(".")[2].rpartition(":")[2]
+        return any(
+            self.aliases.get(scope) == cls_sid or self.aliases.get(f"{scope}.{cls_name}") == cls_sid
+            for scope in self._scopes(module)
+        )
+
+
 class _MemberLookup:
     """Where a method name resolves on a class: a member of the class (of any
     part, for a C# partial type), else of the first base in C3 order that has
     one; failing both, a C# extension method on the class or a base."""
 
-    def __init__(self, symbols, class_bases, partial_siblings, extensions):
+    def __init__(self, symbols, class_bases, partial_siblings, extensions, cs_scope: "_CsNamespaceScope"):
         self.symbols = symbols
         self.class_bases = class_bases
         self.partial_siblings = partial_siblings
         self.extensions = extensions
+        self.cs_scope = cs_scope
         self._mro_memo: dict[str, tuple[str, ...]] = {}
 
     def _mro(self, cls_sid: str) -> tuple[str, ...]:
@@ -278,10 +319,13 @@ class _MemberLookup:
                     return found
         return None
 
-    def extension_method(self, cls_sid: str, mname: str) -> list[str]:
+    def extension_method(self, cls_sid: str, mname: str, caller_module: str) -> list[str]:
         if not self.extensions:
             return []
-        return next((found for base in self._mro(cls_sid) if (found := self.extensions.get((base, mname)))), [])
+        return next((found for base in self._mro(cls_sid) if (found := self._visible(base, mname, caller_module))), [])
+
+    def _visible(self, cls_sid: str, mname: str, caller_module: str) -> list[str]:
+        return [e for e in self.extensions.get((cls_sid, mname), ()) if self.cs_scope.sees(caller_module, e)]
 
 
 def _disambiguate_analysis(
@@ -394,7 +438,7 @@ def _in_scopes(rel_posix: str, scopes: tuple[str, ...]) -> bool:
 
 
 def _walk_workspace_dir(
-    base: Path, include_hidden: bool, found: set[Path]
+    base: Path, include_hidden: bool, found: set[Path], projects: set[Path] | None = None
 ) -> None:
     for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
         dirnames[:] = [
@@ -403,23 +447,83 @@ def _walk_workspace_dir(
             if d not in _SKIP_DIRS and (include_hidden or not d.startswith("."))
         ]
         for fname in filenames:
-            if (include_hidden or not fname.startswith(".")) and is_supported_source_path(fname):
-                found.add(Path(dirpath) / fname)
+            if include_hidden or not fname.startswith("."):
+                _note_workspace_file(Path(dirpath), fname, found, projects)
+
+
+def _note_workspace_file(dirpath: Path, fname: str, found: set[Path], projects: set[Path] | None) -> None:
+    if is_supported_source_path(fname):
+        found.add(dirpath / fname)
+    elif projects is not None and fname.endswith(_CSPROJ_EXT):
+        projects.add(dirpath)
+
+
+def _ancestor_csproj_dirs(root: Path, base: Path) -> set[Path]:
+    """Directories between ``root`` and a scope ``base`` that hold a .csproj:
+    that project encloses the scope's C# files."""
+    return {d for d in base.parents if (d == root or root in d.parents) and any(d.glob("*" + _CSPROJ_EXT))}
 
 
 def _iter_workspace_files(
-    root: Path, scopes: tuple[str, ...] = (), *, include_hidden: bool = False
+    root: Path,
+    scopes: tuple[str, ...] = (),
+    *,
+    include_hidden: bool = False,
+    projects: set[Path] | None = None,
 ) -> list[Path]:
+    """Source files under ``root`` (or its ``scopes``). When ``projects`` is
+    given, also collect the directories holding a .csproj into it."""
     found: set[Path] = set()
     roots = [root / s for s in scopes] if scopes else [root]
     for base in roots:
+        if projects is not None:
+            projects.update(_ancestor_csproj_dirs(root, base))
         if base.is_file():
             if is_supported_source_path(base.name):
                 found.add(base)
             continue
         if base.is_dir():
-            _walk_workspace_dir(base, include_hidden, found)
+            _walk_workspace_dir(base, include_hidden, found, projects)
     return sorted(found)
+
+
+def _project_dir_names(root: Path, projects: set[Path]) -> list[str]:
+    """Root-relative POSIX names of .csproj directories; ``""`` is the root."""
+    return sorted({"" if d == root else d.relative_to(root).as_posix() for d in projects})
+
+
+def _git_tree_csproj_dirs(ls_tree: bytes, include_hidden: bool) -> list[str]:
+    """.csproj directories of a ``git ls-tree -r -z`` listing, as _project_dir_names."""
+    dirs = set()
+    for entry in ls_tree.split(b"\0"):
+        meta, _, raw_path = entry.partition(b"\t")
+        if raw_path.endswith(_CSPROJ_EXT.encode()) and meta.split()[1:2] == [b"blob"]:
+            rel = PurePosixPath(raw_path.decode("utf8", "replace"))
+            if not _should_skip_rel_path(rel.parts, include_hidden):
+                dirs.add(_posix_dir_name(rel.parent))
+    return sorted(dirs)
+
+
+def _posix_dir_name(d: PurePosixPath) -> str:
+    return "" if d == PurePosixPath(".") else d.as_posix()
+
+
+def _assert_projects_fresh(metadata: dict[str, str], csproj_dirs: list[str]) -> None:
+    """A .csproj added, moved or removed rescopes C# `global using` directives."""
+    if "csproj_dirs" in metadata and json.loads(metadata["csproj_dirs"]) != csproj_dirs:
+        raise StaleSnapshotError(
+            "snapshot is stale: the set of C# .csproj projects changed; run codegraph-slicer sync ROOT --db DB"
+        )
+
+
+def _nearest_project(path: str, project_dirs: frozenset[str]) -> str | None:
+    """The .csproj directory nearest above ``path``; None outside every project."""
+    parent = PurePosixPath(path).parent
+    for d in (parent, *parent.parents):
+        name = _posix_dir_name(d)
+        if name in project_dirs:
+            return name
+    return None
 
 
 def _read_ts_or_js_config(root: Path) -> bytes:
@@ -624,7 +728,8 @@ class GraphStore:
         scopes = _normalize_scopes(scope)
         files = {}
         skipped_symlinks = {}
-        for path in _iter_workspace_files(root, scopes, include_hidden=include_hidden):
+        projects: set[Path] = set()
+        for path in _iter_workspace_files(root, scopes, include_hidden=include_hidden, projects=projects):
             rel = path.relative_to(root)
             if _should_skip_rel_path(rel.parts, include_hidden):
                 continue
@@ -649,6 +754,7 @@ class GraphStore:
             skip_unparseable=skip_unparseable,
             scopes=scopes,
             preskipped=skipped_symlinks,
+            csproj_dirs=_project_dir_names(root, projects),
         )
 
     def sync_git_tree(
@@ -690,7 +796,8 @@ class GraphStore:
         skipped_symlinks = {}
         tsconfig_oid = None
         jsconfig_oid = None
-        for entry in git("ls-tree", "-r", "-z", rev).split(b"\0"):
+        ls_tree = git("ls-tree", "-r", "-z", rev)
+        for entry in ls_tree.split(b"\0"):
             if not entry:
                 continue
             meta, raw_path = entry.split(b"\t", 1)
@@ -730,6 +837,7 @@ class GraphStore:
             skip_unparseable=skip_unparseable,
             scopes=scopes,
             preskipped=skipped_symlinks,
+            csproj_dirs=_git_tree_csproj_dirs(ls_tree, include_hidden),
         )
 
     def _sync(
@@ -745,6 +853,7 @@ class GraphStore:
         skip_unparseable=False,
         scopes=(),
         preskipped=None,
+        csproj_dirs=(),
     ):
         started = monotonic()
         base_digest = hashlib.sha256()
@@ -851,13 +960,17 @@ class GraphStore:
             changed = sorted(changed_set)
             for path in sorted(deleted | set(changed)):
                 self.db.execute("DELETE FROM files WHERE path=?", (path,))
-            taken_modules = {
-                row[0] for row in self.db.execute("SELECT module FROM files")
-            }
+            # Modules still owned by files this sync does not re-extract.
+            held = {row[1]: row[0] for row in self.db.execute("SELECT path,module FROM files")}
+            taken_modules = set(held)
+            deferred: list[FileAnalysis] = []
             parsed_count = 0
 
             def _insert_analysis(raw_analysis: FileAnalysis) -> None:
                 nonlocal parsed_count
+                if raw_analysis.module in held:
+                    deferred.append(raw_analysis)
+                    return
                 analysis = _dedupe_analysis_symbols(
                     _disambiguate_analysis(raw_analysis, taken_modules)
                 )
@@ -944,11 +1057,19 @@ class GraphStore:
                         )
                         continue
                     _insert_analysis(raw_analysis)
+            self._reassign_collisions(
+                deferred,
+                held,
+                taken_modules,
+                lambda p: extract_file(p, get_raw(p), packages, source_root, path_aliases),
+                _insert_analysis,
+            )
             removed = deleted | (set(old) & set(skipped))
             for path in sorted(set(old) & set(skipped)):
                 self.db.execute("DELETE FROM files WHERE path=?", (path,))
-            if changed or removed:
-                self._rebind(source_root=source_root)
+            projects_json = json.dumps(list(csproj_dirs))
+            if changed or removed or self._metadata_value("csproj_dirs") != projects_json:
+                self._rebind(source_root=source_root, project_dirs=frozenset(csproj_dirs))
             self.db.execute(
                 "INSERT INTO metadata(key,value) VALUES('engine_sha',?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -965,6 +1086,7 @@ class GraphStore:
                 ("tsconfig_sha", tsconfig_sha),
                 ("skipped_files", json.dumps(skipped, sort_keys=True)),
                 ("scopes", json.dumps(list(scopes))),
+                ("csproj_dirs", projects_json),
             ):
                 self.db.execute(
                     "INSERT INTO metadata(key,value) VALUES(?,?) "
@@ -995,7 +1117,7 @@ class GraphStore:
         metadata = {
             row["key"]: row["value"]
             for row in self.db.execute(
-                "SELECT key,value FROM metadata WHERE key IN ('snapshot_root','snapshot_kind','snapshot_revision','include_hidden','skip_unparseable','tsconfig_sha','skipped_files','scopes')"
+                "SELECT key,value FROM metadata WHERE key IN ('snapshot_root','snapshot_kind','snapshot_revision','include_hidden','skip_unparseable','tsconfig_sha','skipped_files','scopes','csproj_dirs')"
             )
         }
         root_text = metadata.get("snapshot_root")
@@ -1019,7 +1141,8 @@ class GraphStore:
                 )
             if kind == "workspace":
                 actual = {}
-                for path in _iter_workspace_files(root, scopes, include_hidden=include_hidden):
+                projects: set[Path] = set()
+                for path in _iter_workspace_files(root, scopes, include_hidden=include_hidden, projects=projects):
                     rel = path.relative_to(root)
                     if _should_skip_rel_path(rel.parts, include_hidden):
                         continue
@@ -1030,6 +1153,7 @@ class GraphStore:
                         raise StaleSnapshotError(f"snapshot is stale: symlink source refused: {rel.as_posix()}")
                     name = valid_path(rel.as_posix())
                     actual[name] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+                _assert_projects_fresh(metadata, _project_dir_names(root, projects))
             else:
                 def git(*args, input=None):
                     result = subprocess.run(["git", "-C", str(root), *args], env=git_env(), input=input, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
@@ -1045,7 +1169,9 @@ class GraphStore:
                 if hash_function is None:
                     raise StaleSnapshotError(f"snapshot freshness cannot be verified: unsupported Git object format {object_format!r}")
                 actual = {}
-                for entry in git("ls-tree", "-r", "-z", head).split(b"\0"):
+                ls_tree = git("ls-tree", "-r", "-z", head)
+                _assert_projects_fresh(metadata, _git_tree_csproj_dirs(ls_tree, include_hidden))
+                for entry in ls_tree.split(b"\0"):
                     if not entry:
                         continue
                     meta, raw_path = entry.split(b"\t", 1)
@@ -1091,7 +1217,29 @@ class GraphStore:
             detail = changed[0] if changed else "Python file set"
             raise StaleSnapshotError(f"snapshot is stale: Python source differs at {detail}; run codegraph-slicer sync ROOT --db DB")
 
-    def _rebind(self, source_root: str = ""):
+    def _metadata_value(self, key: str) -> str | None:
+        row = self.db.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
+        return row[0] if row is not None else None
+
+    def _reassign_collisions(self, deferred, held, taken_modules, extract, insert) -> None:
+        """Insert each module collision group in path order, as a clean sync would.
+
+        ``deferred`` holds re-extracted files whose natural module is owned by a file
+        this sync left alone (a C# namespace or Java package module need not match
+        the path stem that selects collision participants). That owner is a
+        participant too: evict and re-extract it, so the first path keeps the
+        natural module whatever order the files were indexed in.
+        """
+        modules = sorted({analysis.module for analysis in deferred})
+        owners = [held.pop(module) for module in modules]
+        for path in owners:
+            self.db.execute("DELETE FROM files WHERE path=?", (path,))
+        taken_modules.difference_update(modules)
+        group = deferred + [extract(path) for path in owners]
+        for analysis in sorted(group, key=lambda a: a.path):
+            insert(analysis)
+
+    def _rebind(self, source_root: str = "", project_dirs: frozenset[str] = frozenset()):
         symbols = {
             row["symbol_id"]: row["kind"]
             for row in self.db.execute("SELECT symbol_id,kind FROM symbols")
@@ -1189,7 +1337,7 @@ class GraphStore:
                     row["target_id"], file_lang.get(row["source_file"], "py")
                 )
             )
-        self._apply_global_usings(file_rows, file_lang, wildcard_imports, _rewrite_lang_target)
+        self._apply_global_usings(file_rows, file_lang, wildcard_imports, aliases, _rewrite_lang_target, project_dirs)
         class_members: dict[str, list[tuple[str, str]]] = defaultdict(list)
         if wildcard_imports:
             for sym_id in symbols:
@@ -1282,6 +1430,7 @@ class GraphStore:
             "DEFERRED_CALL",
             "PARTIAL_TYPE",
             "GLOBAL_USING",
+            "GLOBAL_ALIAS",
             "ATTRIBUTE_ALT",
             "EXTENSION_OF",
         )
@@ -1324,7 +1473,8 @@ class GraphStore:
                 resolved_edge_rows,
             )
         self._resolve_cross_file_calls(
-            symbols, file_lang, _rewrite_lang_target, resolve, unresolved_rows
+            symbols, file_lang, _rewrite_lang_target, resolve, unresolved_rows,
+            _CsNamespaceScope(wildcard_imports, aliases),
         )
         defines_rows = [
             (
@@ -1416,7 +1566,8 @@ class GraphStore:
         resolved = [mt for c in candidates if (mt := mro_method(c, mname))]
         if not resolved and extension_method is not None:
             # A member of the type hides an extension method of the same name.
-            resolved = [mt for c in candidates for mt in extension_method(c, mname)]
+            caller_module = ref.source_id.partition(":")[0]
+            resolved = [mt for c in candidates for mt in extension_method(c, mname, caller_module)]
         for mt in resolved:
             self._emit_resolved_call(ref.source_file, ref.source_id, mt, ref.line, edge_buf)
         return bool(resolved)
@@ -1442,7 +1593,7 @@ class GraphStore:
         return []
 
     def _resolve_cross_file_calls(
-        self, symbols, file_lang, rewrite_target, resolve, unresolved_rows
+        self, symbols, file_lang, rewrite_target, resolve, unresolved_rows, cs_scope
     ):
         class_bases, return_types, field_types = self._load_type_facts(
             file_lang, rewrite_target, resolve
@@ -1453,6 +1604,7 @@ class GraphStore:
             class_bases,
             self._load_partial_siblings(symbols),
             self._load_extension_methods(symbols, file_lang, rewrite_target, resolve),
+            cs_scope,
         )
         mro_method = lookup.mro_method
 
@@ -1540,20 +1692,38 @@ class GraphStore:
                 attr_alts[(row["source_file"], row["source_id"], row["line"], alt)] = group
         return attr_alts
 
-    def _apply_global_usings(self, file_rows, file_lang, wildcard_imports, rewrite_target) -> None:
-        """C# `global using N;` imports N into every C# file, not just its own."""
-        global_usings = [
-            rewrite_target(row["target_id"], "cs")
-            for row in self.db.execute(
-                "SELECT DISTINCT target_id FROM raw_edges WHERE kind='GLOBAL_USING' ORDER BY target_id"
-            )
-        ]
-        if not global_usings:
+    def _load_global_usings(self, rewrite_target, project_dirs: frozenset[str]):
+        """C# `global using` namespaces and aliases, keyed by the project (nearest
+        .csproj directory, None outside every project) of the declaring file."""
+        namespaces: dict[str | None, list[str]] = defaultdict(list)
+        global_aliases: dict[str | None, dict[str, str]] = defaultdict(dict)
+        for row in self.db.execute(
+            "SELECT source_file,source_id,target_id,kind FROM raw_edges "
+            "WHERE kind IN ('GLOBAL_USING','GLOBAL_ALIAS') ORDER BY target_id,source_file"
+        ):
+            project = _nearest_project(row["source_file"], project_dirs)
+            target = rewrite_target(row["target_id"], "cs")
+            if row["kind"] == "GLOBAL_ALIAS":
+                global_aliases[project].setdefault(row["source_id"].rpartition(".")[2], target)
+            elif target not in namespaces[project]:
+                namespaces[project].append(target)
+        return namespaces, global_aliases
+
+    def _apply_global_usings(self, file_rows, file_lang, wildcard_imports, aliases, rewrite_target, project_dirs) -> None:
+        """C# `global using` imports into every C# file of its project, or of the
+        repository when no .csproj is known. An alias binds as a file's own
+        using alias does; a type the file declares keeps its name."""
+        namespaces, global_aliases = self._load_global_usings(rewrite_target, project_dirs)
+        if not namespaces and not global_aliases:
             return
         for row in file_rows:
-            if file_lang.get(row["path"]) == "cs":
-                own = wildcard_imports[row["module"]]
-                own.extend(g for g in global_usings if g not in own)
+            if file_lang.get(row["path"]) != "cs":
+                continue
+            project = _nearest_project(row["path"], project_dirs)
+            own = wildcard_imports[row["module"]]
+            own.extend(g for g in namespaces.get(project, ()) if g not in own)
+            for name, target in global_aliases.get(project, {}).items():
+                aliases.setdefault(f"{row['module']}.{name}", target)
 
     def _fanout_cs_receiver_overloads(self, symbols, file_lang):
         # A C# call on another type's receiver names the method without an

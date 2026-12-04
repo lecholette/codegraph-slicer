@@ -1,5 +1,8 @@
 import json
+import subprocess
 from pathlib import Path
+
+import pytest
 
 from codegraph_slicer import (
     GraphStore,
@@ -10,6 +13,7 @@ from codegraph_slicer import (
 from codegraph_slicer.ast_extractor import is_test_path
 from codegraph_slicer.lazy_slicer import _resolve_head_to_path, _resolve_target_to_paths, lazy_slice_context
 from codegraph_slicer.slicer import query_call_impact
+from codegraph_slicer.store import StaleSnapshotError
 
 
 def _write(root: Path, files: dict[str, str]) -> None:
@@ -612,12 +616,14 @@ public class Top { }
 """
     analysis = extract_file("N/a.cs", src)
     sids = {s.symbol_id for s in analysis.symbols}
-    for sid in ("N.a:Dbg", "N.a:Dbg.Run", "N.a:Tr", "N.a:Rel", "N.a:C.M", "N.a:C.K", "N.a:Top"):
+    # Top is a root-level type outside any namespace block: it is global, so the
+    # module is path-named and the types of block N carry their namespace.
+    for sid in ("N.a:N.Dbg", "N.a:N.Dbg.Run", "N.a:N.Tr", "N.a:N.Rel", "N.a:N.C.M", "N.a:N.C.K", "N.a:Top"):
         assert sid in sids, sid
     calls = _edges(analysis, "CALLS")
-    assert ("N.a:Dbg.Run", "N.a:Dbg.Helper") in calls
+    assert ("N.a:N.Dbg.Run", "N.a:N.Dbg.Helper") in calls
     # A field declared under #if still types its receiver.
-    assert ("N.a:C.M", "N.a:Dbg.Run") in calls
+    assert ("N.a:N.C.M", "N.a:N.Dbg.Run") in calls
     assert ("N.a:", "Dbg.Tools") in _edges(analysis, "IMPORTS")
 
 
@@ -900,6 +906,80 @@ def test_csharp_attribute_without_suffix_binds_across_files(tmp_path):
     assert diags == []
 
 
+def test_csharp_namespace_qualified_static_call_binds_the_type(tmp_path):
+    # C8: `Lib.Other.Run()` parses as a member access chain; a chain headed by
+    # no local or field names a type, while `loc.Inner.Make()` stays an instance
+    # call and a generic step keeps the chain off the type path.
+    _, edges, diags = _sync_rows(
+        tmp_path,
+        {
+            "a.cs": (
+                "namespace Lib { public class Other { public static void Run() {} } }\n"
+                "namespace App { public class A { Svc fld; public void Go(Svc loc) {"
+                " Lib.Other.Run(); Util.Tools.Helper.Make(); loc.Inner.Make(); fld.Inner.Make();"
+                " Lib.Box<int>.Make(); } } }\n"
+            ),
+            "U.cs": "namespace Util.Tools;\npublic static class Helper { public static int Make() => 1; }\n",
+            "S.cs": "namespace App;\npublic class Svc { public Svc Inner; public void Make() {} }\n",
+        },
+    )
+    calls = {t for s, t, k in edges if s == "Lib.a:App.A.Go" and k == "CALLS"}
+    assert calls == {"Lib.a:Other.Run", "Util.Tools.U:Helper.Make"}
+    assert sorted(t for _, t, k in diags if k == "CALLS") == ["?Lib.Box<int>.Make", "?fld.Inner.Make", "?loc.Inner.Make"]
+
+
+def test_csharp_overloads_admit_optional_and_params_arities():
+    # C7: an overload needing defaults or a params expansion is admissible; an
+    # exact parameter count still wins a tie, and nothing admissible falls back
+    # to the unsuffixed name.
+    src = b"""namespace N;
+class C {
+  void M(string x) {}
+  void M(int x = 0) {}
+  void P(int a) {}
+  void P(params int[] a) {}
+  void Q(int a, int b) {}
+  void Q(string s, int b = 0) {}
+  void R(int a) {}
+  void R(int a, int b = 0) {}
+  void S(int a) {}
+  void V(int a) {}
+  void V(params int[] a) {}
+  void W(string s) {}
+  void W(int a, int b = 0) {}
+  void X(int a) {}
+  void X(int a, params int[] r) {}
+  void Go() { M(); P(1,2,3); Q("s"); R(1); S(); V(5); W(5); X(1); }
+}
+"""
+    calls = {e.target for e in extract_file("N/C.cs", src).edges if e.kind == "CALLS"}
+    assert calls == {"N.C:C.M#2", "N.C:C.P#2", "N.C:C.Q#2", "N.C:C.R", "N.C:C.S", "N.C:C.V", "N.C:C.W#2", "N.C:C.X"}
+
+
+def test_csharp_constructor_initializer_calls_are_scanned():
+    # C6: `: this(...)` and `: base(...)` run their arguments with the
+    # constructor's parameters in scope, then call the delegated constructor.
+    src = b"""namespace A;
+public class Base { public Base(int x) {} }
+public class Svc : Base {
+    public Svc() : this(Helper()) {}
+    public Svc(int a) : base(Helper2(a)) {}
+    public Svc(Base b, int c) : this(b.Size()) {}
+    static int Helper() => 1;
+    static int Helper2(int v) => v;
+}
+"""
+    calls = {(e.source, e.target) for e in extract_file("A/Svc.cs", src).edges if e.kind == "CALLS"}
+    assert calls == {
+        ("A.Svc:Svc.Svc", "A.Svc:Svc.Helper"),
+        ("A.Svc:Svc.Svc", "A.Svc:Svc.Svc#2"),
+        ("A.Svc:Svc.Svc#2", "A.Svc:Svc.Helper2"),
+        ("A.Svc:Svc.Svc#2", "A.Svc:Base"),
+        ("A.Svc:Svc.Svc#3", "A.Svc:Base.Size"),
+        ("A.Svc:Svc.Svc#3", "A.Svc:Svc.Svc#2"),
+    }
+
+
 def test_csharp_extension_method_call_links_static_method(tmp_path):
     # F14: `g.Twice()` on a Foo receiver calls the extension Ext.Twice(this Foo).
     stats, edges, diags = _sync_rows(
@@ -942,6 +1022,41 @@ def test_csharp_instance_method_wins_over_extension(tmp_path):
     )
     assert ("N.U:U.Go", "N.Foo:Foo.Twice", "CALLS") in edges
     assert ("N.U:U.Go", "N.Ext:Ext.Twice", "CALLS") not in edges
+
+
+def test_csharp_extension_method_needs_its_namespace_in_scope(tmp_path):
+    # C5: two namespaces extend the same type; the caller imports only one.
+    _, edges, _ = _sync_rows(
+        tmp_path,
+        {
+            "Svc.cs": "namespace Shared;\npublic class Svc {}\n",
+            "A.cs": "namespace ExtA;\npublic static class ExtA { public static int M(this Shared.Svc s) => 1; }\n",
+            "B.cs": "namespace ExtB;\npublic static class ExtB { public static int M(this Shared.Svc s) => 2; }\n",
+            "U.cs": "namespace App;\nusing ExtB;\nclass U { int Go(Shared.Svc s) { return s.M(); } }\n",
+        },
+    )
+    calls = {t for s, t, k in edges if s == "App.U:U.Go" and k == "CALLS"}
+    assert calls == {"ExtB.B:ExtB.M"}
+
+
+def test_csharp_extension_method_in_enclosing_global_or_static_imported_scope(tmp_path):
+    # C5: an enclosing namespace, the global namespace and `using static` all
+    # bring extension methods into scope without a namespace `using`.
+    _, edges, _ = _sync_rows(
+        tmp_path,
+        {
+            "Svc.cs": "namespace Shared;\npublic class Svc {}\n",
+            "Outer.cs": "namespace App;\npublic static class OuterExt { public static int A(this Shared.Svc s) => 1; }\n",
+            "Glob.cs": "public static class GlobExt { public static int B(this Shared.Svc s) => 2; }\n",
+            "Stat.cs": "namespace Lib;\npublic static class StatExt { public static int C(this Shared.Svc s) => 3; }\n",
+            "U.cs": (
+                "namespace App.Inner;\nusing static Lib.StatExt;\n"
+                "class U { int Go(Shared.Svc s) { return s.A() + s.B() + s.C(); } }\n"
+            ),
+        },
+    )
+    calls = {t for s, t, k in edges if s == "App.Inner.U:U.Go" and k == "CALLS"}
+    assert calls == {"App.Outer:OuterExt.A", "Glob:GlobExt.B", "Lib.Stat:StatExt.C"}
 
 
 def test_csharp_tuple_names_and_type_params_are_not_type_uses():
@@ -1109,3 +1224,193 @@ def test_csharp_contracts_on_callee_stub_match_java(tmp_path):
     assert "// @requires: not (amount <= 0)" in text
     assert '// @raises: ArgumentException("E_SCHEMA: amount must be > 0")' in text
     assert "// @mutates: this.validationCount" in text
+
+
+def _module_and_symbol_ids(db: Path) -> tuple[list, list]:
+    with GraphStore(db) as store:
+        files = sorted((r["path"], r["module"]) for r in store.rows("SELECT path,module FROM files"))
+        syms = sorted((r["file_path"], r["symbol_id"]) for r in store.rows("SELECT file_path,symbol_id FROM symbols"))
+    return files, syms
+
+
+def test_csharp_namespace_collision_ids_do_not_depend_on_sync_history(tmp_path):
+    # B/Util.cs holds the natural module Lib.Util. Adding A/Util.cs in the same
+    # namespace must reassign both the way a clean sync would (path order), so
+    # the unchanged holder B is a collision participant too.
+    src = "namespace Lib { public class Util { public void M() {} } }\n"
+    root = tmp_path / "repo"
+    _write(root, {"B/Util.cs": src})
+    incremental = tmp_path / "inc.sqlite"
+    with GraphStore(incremental) as store:
+        store.sync_workspace(root)
+    _write(root, {"A/Util.cs": src})
+    with GraphStore(incremental) as store:
+        store.sync_workspace(root)
+        store.assert_fresh()
+    clean = tmp_path / "clean.sqlite"
+    with GraphStore(clean) as store:
+        store.sync_workspace(root)
+    assert _module_and_symbol_ids(incremental) == _module_and_symbol_ids(clean)
+    files, _ = _module_and_symbol_ids(incremental)
+    assert files == [("A/Util.cs", "Lib.Util"), ("B/Util.cs", "Lib.Util_cs")]
+
+
+def test_csharp_global_type_before_block_namespace_keeps_its_own_identity():
+    # C2: only a file-scoped namespace moves root-level types into a namespace.
+    # A root-level type next to a block namespace is in the global namespace.
+    src = b"class Foo { void A(){} }\nnamespace N { class Foo { void B(){} } }\n"
+    analysis = extract_file("X.cs", src)
+    kinds = sorted((s.kind, s.symbol_id) for s in analysis.symbols if s.kind != "module")
+    assert analysis.module == "X"
+    assert kinds == [("class", "X:Foo"), ("class", "X:N.Foo"), ("method", "X:Foo.A"), ("method", "X:N.Foo.B")]
+    aliases = _edges(analysis, "ALIAS")
+    assert ("N.Foo", "X:N.Foo") in aliases
+    assert ("__default_ns__.Foo", "X:Foo") in aliases
+
+
+def test_csharp_namespace_block_usings_do_not_leak_into_sibling_blocks(tmp_path):
+    # C3: a using directive inside a namespace block is visible only in that block.
+    src = b"""using Shared = Lib.Base;
+namespace A { using Tool = Lib.One; class X { void M(){ Tool.Go(); Shared.Run(); } } }
+namespace B { using Tool = Lib.Two; class Y { void M(){ Tool.Go(); } } }
+namespace C { class Z { void M(){ Tool.Go(); } } }
+"""
+    calls = _edges(extract_file("a.cs", src), "CALLS")
+    assert ("A.a:X.M", "Lib.One.Go") in calls
+    assert ("A.a:X.M", "Lib.Two.Go") not in calls
+    assert ("A.a:X.M", "Lib.Base.Run") in calls
+    assert ("A.a:B.Y.M", "Lib.Two.Go") in calls
+    assert ("A.a:B.Y.M", "Lib.One.Go") not in calls
+    assert not any(src_id == "A.a:C.Z.M" and t.startswith("Lib.") for src_id, t in calls)
+    lib = "namespace Lib { class Base { public static void Run(){} } class One { public static void Go(){} } class Two { public static void Go(){} } }\n"
+    _, edges, _ = _sync_rows(tmp_path, {"a.cs": src.decode(), "Lib.cs": lib})
+    linked = {(s, t) for s, t, k in edges if k == "CALLS"}
+    assert ("A.a:X.M", "Lib.Lib:One.Go") in linked
+    assert ("A.a:X.M", "Lib.Lib:Base.Run") in linked
+    assert ("A.a:B.Y.M", "Lib.Lib:Two.Go") in linked
+    assert not any(s == "A.a:C.Z.M" for s, _ in linked)
+
+
+def test_csharp_global_using_alias_applies_to_every_file(tmp_path):
+    # C4: `global using Gateway = Lib.Service;` binds Gateway in every file of the
+    # project, for type uses and for calls through a Gateway-typed receiver.
+    _, edges, _ = _sync_rows(
+        tmp_path,
+        {
+            "Lib/S.cs": "namespace Lib;\npublic class Service { public void Run() {} }\n",
+            "G.cs": "global using Gateway = Lib.Service;\n",
+            "C.cs": "namespace App;\npublic class Client { public void Go(Gateway g) { g.Run(); } }\n",
+        },
+    )
+    assert ("App.C:Client.Go", "Lib.S:Service", "USES_TYPE") in edges
+    assert ("App.C:Client.Go", "Lib.S:Service.Run", "CALLS") in edges
+
+
+_TWO_PROJECTS = {
+    "A/A.csproj": "<Project/>",
+    "B/B.csproj": "<Project/>",
+    "A/G.cs": "global using LibA;\nglobal using Gateway = LibA.Service;\n",
+    "B/G.cs": "global using LibB;\n",
+    "LibA/S.cs": "namespace LibA;\npublic class Service { public void Run() {} }\n",
+    "LibB/S.cs": "namespace LibB;\npublic class Service { public void Run() {} }\n",
+    "B/C.cs": "namespace AppB;\npublic class Client { public void Go(Service s) { s.Run(); } }\n",
+    "B/D.cs": "namespace AppB;\npublic class Other { public void Go(Gateway g) {} }\n",
+}
+
+
+def _client_type_uses(edges) -> set[tuple[str, str]]:
+    return {(s, t) for s, t, k in edges if k == "USES_TYPE" and s.startswith("AppB.")}
+
+
+def test_csharp_global_using_is_scoped_to_its_csproj(tmp_path):
+    # C4: a global using applies to its own project (nearest enclosing .csproj),
+    # so project B's Service is LibB's and project A's alias is unknown in B.
+    _, edges, _ = _sync_rows(tmp_path, _TWO_PROJECTS)
+    assert _client_type_uses(edges) == {("AppB.C:Client.Go", "LibB.S:Service")}
+    assert ("AppB.C:Client.Go", "LibB.S:Service.Run", "CALLS") in edges
+
+
+def test_csharp_global_using_applies_repo_wide_without_csproj(tmp_path):
+    files = {k: v for k, v in _TWO_PROJECTS.items() if not k.endswith(".csproj")}
+    files.pop("B/G.cs")
+    _, edges, _ = _sync_rows(tmp_path, files)
+    assert _client_type_uses(edges) == {
+        ("AppB.C:Client.Go", "LibA.S:Service"),
+        ("AppB.D:Other.Go", "LibA.S:Service"),
+    }
+
+
+def test_csharp_csproj_change_rebinds_and_marks_snapshot_stale(tmp_path):
+    # With no .csproj every global using is repo-wide; adding B/B.csproj alone
+    # (no source change) must rescope them on the next sync.
+    files = {k: v for k, v in _TWO_PROJECTS.items() if not k.endswith(".csproj")}
+    root = tmp_path / "repo"
+    _write(root, files)
+    db = tmp_path / "g.sqlite"
+    with GraphStore(db) as store:
+        store.sync_workspace(root)
+        edges = {(r["source_id"], r["target_id"], r["kind"]) for r in store.rows("SELECT source_id,target_id,kind FROM edges")}
+    assert ("AppB.C:Client.Go", "LibA.S:Service") in _client_type_uses(edges)
+    _write(root, {"B/B.csproj": "<Project/>"})
+    with GraphStore(db) as store:
+        with pytest.raises(StaleSnapshotError):
+            store.assert_fresh()
+        store.sync_workspace(root)
+        store.assert_fresh()
+        edges = {(r["source_id"], r["target_id"], r["kind"]) for r in store.rows("SELECT source_id,target_id,kind FROM edges")}
+    assert _client_type_uses(edges) == {("AppB.C:Client.Go", "LibB.S:Service")}
+
+
+def test_csharp_global_using_is_scoped_to_its_csproj_in_a_git_snapshot(tmp_path):
+    root = tmp_path / "repo"
+    _write(root, _TWO_PROJECTS)
+    for args in (["init", "-q"], ["add", "-A"], ["-c", "user.email=f@example.invalid", "-c", "user.name=F", "commit", "-qm", "x"]):
+        subprocess.run(["git", *args], cwd=root, check=True)
+    with GraphStore(tmp_path / "g.sqlite") as store:
+        store.sync_git_tree(root, "HEAD")
+        store.assert_fresh()
+        edges = {(r["source_id"], r["target_id"], r["kind"]) for r in store.rows("SELECT source_id,target_id,kind FROM edges")}
+    assert _client_type_uses(edges) == {("AppB.C:Client.Go", "LibB.S:Service")}
+
+
+def test_csharp_scoped_sync_finds_the_csproj_above_its_scope(tmp_path):
+    # B/B.csproj sits above the indexed scope B/Src; its files are still project B
+    # and do not take the global using of Tools/, which is in no project.
+    root = tmp_path / "repo"
+    _write(
+        root,
+        {
+            "B/B.csproj": "<Project/>",
+            "B/Src/G.cs": "global using LibB;\n",
+            "B/Src/C.cs": _TWO_PROJECTS["B/C.cs"],
+            "Tools/G.cs": "global using LibA;\n",
+            "LibA/S.cs": _TWO_PROJECTS["LibA/S.cs"],
+            "LibB/S.cs": _TWO_PROJECTS["LibB/S.cs"],
+        },
+    )
+    with GraphStore(tmp_path / "g.sqlite") as store:
+        store.sync_workspace(root, scope=["B/Src", "Tools", "LibA", "LibB"])
+        store.assert_fresh()
+        edges = {(r["source_id"], r["target_id"], r["kind"]) for r in store.rows("SELECT source_id,target_id,kind FROM edges")}
+    assert _client_type_uses(edges) == {("AppB.C:Client.Go", "LibB.S:Service")}
+
+
+def test_csharp_symbol_body_is_its_declaration_span_not_its_lines():
+    # Two methods on one line: each body is its own declaration, so a slice of G
+    # does not show F and G's contract does not inherit F's throw. Lines stay whole
+    # for locations, and the indentation before a declaration is kept.
+    from codegraph_slicer.contracts import extract_direct_contract
+    from codegraph_slicer.csharp_extractor import extract_csharp_file
+
+    src = (
+        b"class A { void F() { if (x) throw new E(); } void G() { return; } }\n"
+        b"class B\n{\n    void H()\n    {\n    }\n}\n"
+    )
+    bodies = {s.symbol_id: (s.body, s.start, s.end) for s in extract_csharp_file("A.cs", src).symbols}
+    assert bodies["A:A.F"] == ("void F() { if (x) throw new E(); }", 1, 1)
+    assert bodies["A:A.G"] == ("void G() { return; }", 1, 1)
+    assert bodies["A:A"] == (src.decode().splitlines()[0], 1, 1)
+    assert bodies["A:B.H"] == ("    void H()\n    {\n    }", 4, 6)
+    assert extract_direct_contract(bodies["A:A.G"][0], "A.cs").raises == ()
+    crlf = {s.symbol_id: s.body for s in extract_csharp_file("A.cs", src.replace(b"\n", b"\r\n")).symbols}
+    assert crlf["A:B.H"] == bodies["A:B.H"][0]

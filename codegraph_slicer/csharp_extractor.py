@@ -315,7 +315,28 @@ _CS_COMPUTED_RECEIVERS = frozenset(
     }
 )
 
-OverloadIndex = dict[str, dict[int, list[tuple[tuple[str | None, ...], str]]]]
+
+@dataclass(frozen=True)
+class _Overload:
+    """One declaration of a method name: the types of its parameters before any
+    `params` array, how many of them lack a default, and whether a `params`
+    array takes any further arguments."""
+
+    sid: str
+    ptypes: tuple[str | None, ...]
+    required: int
+    variadic: bool
+
+    def admits(self, n_args: int) -> bool:
+        return self.required <= n_args and (self.variadic or n_args <= len(self.ptypes))
+
+    def exact(self, n_args: int) -> bool:
+        """Every parameter gets an argument: no default and no params array,
+        which a lone argument may fill in normal or expanded form."""
+        return not self.variadic and n_args == len(self.ptypes)
+
+
+OverloadIndex = dict[str, list[_Overload]]
 
 
 def _executable_body(node):
@@ -385,6 +406,15 @@ def _decl_children(container):
             yield child
 
 
+def _decl_text(data: bytes, node) -> str:
+    """`node`'s source by its byte span, not its lines, so a declaration sharing a
+    line with another holds only itself. The indentation before a declaration
+    that starts its line is kept, and CRLF reads as LF, as in the file's lines."""
+    line_start = data.rfind(b"\n", 0, node.start_byte) + 1
+    start = line_start if data[line_start : node.start_byte].isspace() else node.start_byte
+    return data[start : node.end_byte].decode("utf-8").replace("\r\n", "\n")
+
+
 def _body_decls(node):
     """Declarations in `node`'s body; none when it has no body."""
     body = node.child_by_field_name("body")
@@ -430,12 +460,23 @@ def csharp_module_name(path: str, namespace: str | None, source_root: str = "") 
 
 
 def _extract_namespace(data: bytes, root) -> str | None:
+    """The namespace of the file's root-level types, which names its module.
+
+    A file-scoped namespace holds every root-level type. Without one, root-level
+    types are in the global namespace (None); a file with none is named after
+    its first namespace block.
+    """
+    first_block = None
     for child in _decl_children(root):
-        if child.type in _CS_NAMESPACE_DECLS:
-            name_node = child.child_by_field_name("name")
-            if name_node is not None:
-                return node_text(data, name_node)
-    return None
+        if child.type in _CS_TYPE_NODES:
+            return None
+        name_node = child.child_by_field_name("name") if child.type in _CS_NAMESPACE_DECLS else None
+        if name_node is None:
+            continue
+        if child.type == "file_scoped_namespace_declaration":
+            return node_text(data, name_node)
+        first_block = first_block or node_text(data, name_node)
+    return first_block
 
 
 def _arity_suffix(params_node) -> str:
@@ -560,15 +601,13 @@ def _extract_call_args(arg_list) -> list:
     return [c for c in arg_list.children if c.type == "argument"]
 
 
-def _extract_param_types(data: bytes, param_list) -> tuple[str | None, ...]:
-    if param_list is None:
-        return ()
-    out: list[str | None] = []
-    for c in param_list.children:
-        if c.type == "parameter":
-            pt_node = c.child_by_field_name("type")
-            out.append(_base_type_name(data, pt_node))
-    return tuple(out)
+def _overload_of(data: bytes, sid: str, param_list) -> _Overload:
+    params = [c for c in param_list.children if c.type == "parameter"] if param_list is not None else []
+    ptypes = tuple(_base_type_name(data, c.child_by_field_name("type")) for c in params)
+    required = sum(1 for c in params if child_of_type(c, "=") is None)
+    # The grammar puts `params T[] name` beside the parameters, not in one.
+    variadic = param_list is not None and child_of_type(param_list, "params") is not None
+    return _Overload(sid, ptypes, required, variadic)
 
 
 def _arg_expression(arg_node):
@@ -619,24 +658,22 @@ def _select_overload_targets(
     mname: str,
     arg_nodes: list,
     class_sid: str,
-    overload_arities: dict,
+    overloads: OverloadIndex,
     data: bytes,
     local_types: dict[str, str],
     field_types: dict[str, str],
 ) -> list[str]:
-    by_arity = overload_arities.get(mname, {})
-    cands = by_arity.get(len(arg_nodes), [])
+    """The overloads a call can bind to: those admitting its argument count,
+    narrowed to the ones its argument types match, then to the ones needing no
+    default or params expansion, as C# breaks such a tie."""
+    n_args = len(arg_nodes)
+    cands = [o for o in overloads.get(mname, ()) if o.admits(n_args)]
     if not cands:
         return [f"{class_sid}.{mname}"]
     arg_types = [_infer_cs_arg_type(data, a, local_types, field_types) for a in arg_nodes]
-    matched = [
-        m_sid
-        for ptypes, m_sid in cands
-        if all(_param_matches_arg(pt, at) for pt, at in zip(ptypes, arg_types))
-    ]
-    if matched:
-        return matched
-    return [m_sid for _, m_sid in cands]
+    matched = [o for o in cands if all(_param_matches_arg(pt, at) for pt, at in zip(o.ptypes, arg_types))]
+    pool = matched or cands
+    return [o.sid for o in ([o for o in pool if o.exact(n_args)] or pool)]
 
 
 def _extract_attributes(data: bytes, decl_node) -> list[tuple[str, int]]:
@@ -783,7 +820,7 @@ class _CSharpFileExtractor:
         for child in _decl_children(self.root):
             self._collect_local_types(child, [], None, type_decls)
         self._assign_type_ids(type_decls)
-        self._collect_usings(self.root)
+        self._collect_usings(self.root, file_wide=True)
         # Top-level statements (C# 9) run in a synthesized entry point; attribute
         # their calls to the module, as module-level code is for Python and TS.
         # Locals declared by one statement stay in scope for the following ones.
@@ -865,16 +902,24 @@ class _CSharpFileExtractor:
             if len(tparts) == 1 and not prefix:
                 self.local_types_defined[tparts[0]] = sid
 
-    def _collect_usings(self, container):
+    def _collect_usings(self, container, file_wide: bool):
+        """Record the using directives declared directly in `container`."""
         for child in _decl_children(container):
             if child.type == "using_directive":
-                self._record_using(child)
-            elif child.type == "namespace_declaration":
-                body = child.child_by_field_name("body")
-                if body is not None:
-                    self._collect_usings(body)
+                self._record_using(child, file_wide)
 
-    def _record_using(self, using):
+    @contextmanager
+    def _block_usings(self, ns_body):
+        """A namespace block's usings bind names only inside that block."""
+        outer = self.imports
+        self.imports = dict(outer)
+        try:
+            self._collect_usings(ns_body, file_wide=False)
+            yield
+        finally:
+            self.imports = outer
+
+    def _record_using(self, using, file_wide: bool):
         alias_node = using.child_by_field_name("name")
         target_node = _using_target(using, alias_node)
         if target_node is None:
@@ -885,11 +930,20 @@ class _CSharpFileExtractor:
         if self.file_is_test:
             self.edges.append(Edge(f"{self.module}:", imp_target, "TESTS", line))
         if alias_node is not None:
-            alias_name = node_text(self.data, alias_node)
-            self.imports[alias_name] = imp_target
-            self.edges.append(Edge(f"{self.module}.{alias_name}", imp_target, "ALIAS", 0))
+            self._record_alias_using(using, node_text(self.data, alias_node), imp_target, file_wide)
         else:
             self._record_namespace_using(using, imp_target)
+
+    def _record_alias_using(self, using, alias_name: str, imp_target: str, file_wide: bool):
+        self.imports[alias_name] = imp_target
+        if not file_wide:
+            # A block's alias is bound by this extractor inside the block; a
+            # module-wide binding would leak it into sibling blocks.
+            return
+        self.edges.append(Edge(f"{self.module}.{alias_name}", imp_target, "ALIAS", 0))
+        if any(c.type == "global" for c in using.children):
+            # Binds the alias in every file of the project; the store fans it out.
+            self.edges.append(Edge(f"{self.module}.{alias_name}", imp_target, "GLOBAL_ALIAS", 0))
 
     def _record_namespace_using(self, using, imp_target: str):
         self.edges.append(Edge(self.module, imp_target, "WILDCARD_IMPORT", 0))
@@ -990,7 +1044,7 @@ class _CSharpFileExtractor:
         s_line = start_line(node)
         e_line = end_line(node)
         sig = signature_before_body(self.data, node, body_node)
-        self.symbols.append(Symbol(sid, kind, sig, "\n".join(self.lines[s_line - 1 : e_line]), s_line, e_line, complexity))
+        self.symbols.append(Symbol(sid, kind, sig, _decl_text(self.data, node), s_line, e_line, complexity))
 
     # -- type declarations --------------------------------------------------
 
@@ -1003,7 +1057,8 @@ class _CSharpFileExtractor:
             elif child.type == "namespace_declaration":
                 body = child.child_by_field_name("body")
                 if body is not None:
-                    self._visit_top(body, self._child_ns(child, cur_ns), top_level)
+                    with self._block_usings(body):
+                        self._visit_top(body, self._child_ns(child, cur_ns), top_level)
 
     def visit_type_decl(self, node, type_scope: list[str], ns: str | None):
         ident = node.child_by_field_name("name")
@@ -1108,8 +1163,8 @@ class _CSharpFileExtractor:
         scope.own_methods.add(m_name)
         pre_counts[m_name] = pre_counts.get(m_name, 0) + 1
         m_sid = _overload_sid(scope.class_sid, m_name, pre_counts[m_name])
-        ptypes = _extract_param_types(self.data, member.child_by_field_name("parameters"))
-        scope.overload_arities.setdefault(m_name, {}).setdefault(len(ptypes), []).append((ptypes, m_sid))
+        overload = _overload_of(self.data, m_sid, member.child_by_field_name("parameters"))
+        scope.overload_arities.setdefault(m_name, []).append(overload)
 
     def _visit_members(self, body_node, scope: _TypeScope, type_parts: list[str], ns: str | None, type_is_test: bool):
         method_counts: dict[str, int] = {}
@@ -1141,8 +1196,25 @@ class _CSharpFileExtractor:
             body = _BodyScope(sid, scope, {}, in_test)
             self._body_type_uses(body, node.child_by_field_name("returns") or node.child_by_field_name("type"))
             self._record_params(node, body)
+            self._scan_ctor_initializer(child_of_type(node, "constructor_initializer"), mname, body)
             if body_block is not None:
                 self._scan_cs_expressions(body_block, body)
+
+    def _scan_ctor_initializer(self, init, ctor_name: str, body: _BodyScope):
+        """`: this(...)` or `: base(...)` runs before the body with the
+        constructor's parameters in scope, then calls the delegated constructor:
+        an overload of this one, or the base type as `new Base(...)` would."""
+        if init is None:
+            return
+        args = child_of_type(init, "argument_list")
+        if args is not None:
+            self._scan_cs_expressions(args, body)
+        line = start_line(init)
+        if child_of_type(init, "this") is not None:
+            call = _CallSite(body, line, ctor_name, body.overload_targets(self.data, ctor_name, _extract_call_args(args)))
+            self._emit_calls(call, call.own_targets)
+        elif body.owner.superclass_target is not None:
+            self.emit(body.sid, body.owner.superclass_target, "CALLS", line, body.in_test)
 
     def _register_blocks(self, body_block):
         """Queue the brace blocks of a member body for the skeleton."""
@@ -1353,7 +1425,22 @@ class _CSharpFileExtractor:
             return True
         if rname in _CS_BUILTINS or rname.startswith("System."):
             return True
-        return receiver.type in {"identifier", "qualified_name"} and self._call_on_typed_receiver(call, rname)
+        return self._names_type(receiver, call.body) and self._call_on_typed_receiver(call, rname)
+
+    def _names_type(self, receiver, body: _BodyScope) -> bool:
+        """A receiver that can only name a type: a bare or qualified name, or an
+        identifier chain like `Lib.Other`, which the grammar parses as member
+        access, whose head is no local or field."""
+        head = receiver
+        while head.type == "member_access_expression":
+            name = head.child_by_field_name("name")
+            if name is None or name.type != "identifier":
+                return False
+            head = head.child_by_field_name("expression")
+        if head is receiver:
+            return receiver.type in {"identifier", "qualified_name"}
+        head_name = node_text(self.data, head) if head.type == "identifier" else None
+        return head_name is not None and head_name not in body.local_types and head_name not in body.owner.field_types
 
     def _call_on_unresolved_receiver(self, receiver, call: _CallSite):
         raw_recv = node_text(self.data, receiver).strip()
