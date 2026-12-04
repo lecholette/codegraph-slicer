@@ -63,7 +63,8 @@ class FileAnalysis:
 # The import system, not attribute lookup on `pkg`, finds the part before it.
 MODULE_END = "|"
 TS_JS_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
-SUPPORTED_EXTENSIONS = (".py", ".java", ".go", *TS_JS_EXTENSIONS)
+SUPPORTED_EXTENSIONS = (".py", ".java", ".go", *TS_JS_EXTENSIONS, ".rs")
+RUST_EXTENSIONS = (".rs",)
 _EXCLUDED_SUFFIXES = (".d.ts", ".min.js", ".bundle.js")
 _TS_JS_TEST_SUFFIXES = tuple(
     f"{tag}{ext}" for tag in (".test", ".spec") for ext in TS_JS_EXTENSIONS
@@ -95,7 +96,9 @@ def is_test_path(path: str) -> bool:
         )
     if path.endswith(".go"):
         return name.endswith("_test.go")
-    return False
+    return path.endswith(RUST_EXTENSIONS) and any(
+        part in {"tests", "benches"} for part in parts[:-1]
+    )
 
 
 def plain_target(target: str) -> str:
@@ -353,25 +356,32 @@ def detect_layout(paths) -> tuple[str, frozenset[str]]:
     return source_root, packages
 
 
-def _dispatch_java(path, source, source_root, path_aliases, go_module):
+def _dispatch_java(path, source, source_root, path_aliases, go_module, root):
     from .java_extractor import extract_java_file
 
     return extract_java_file(path, source, source_root)
 
 
-def _dispatch_ts_js(path, source, source_root, path_aliases, go_module):
+def _dispatch_ts_js(path, source, source_root, path_aliases, go_module, root):
     from .ts_extractor import extract_typescript_file
 
     return extract_typescript_file(path, source, source_root, path_aliases)
 
 
-def _dispatch_go(path, source, source_root, path_aliases, go_module):
+def _dispatch_go(path, source, source_root, path_aliases, go_module, root):
     from .go_extractor import extract_go_file
 
     return extract_go_file(path, source, source_root, go_module)
 
 
+def _dispatch_rust(path, source, source_root, path_aliases, go_module, root):
+    from .rust_extractor import extract_rust_file
+
+    return extract_rust_file(path, source, source_root, root)
+
+
 _EXTENSION_EXTRACTORS = {
+    ".rs": _dispatch_rust,
     ".java": _dispatch_java,
     ".go": _dispatch_go,
     **{ext: _dispatch_ts_js for ext in TS_JS_EXTENSIONS},
@@ -385,12 +395,14 @@ def extract_file(
     source_root: str = "",
     path_aliases: dict[str, str] | None = None,
     go_module: str = "",
+    *,
+    root: str = "",
 ) -> FileAnalysis:
     """Extract one file; string constants naming a module in `packages` become IMPORTS."""
     valid_path(path)
     extension_extractor = _EXTENSION_EXTRACTORS.get(PurePosixPath(path).suffix)
     if extension_extractor is not None:
-        return extension_extractor(path, source, source_root, path_aliases, go_module)
+        return extension_extractor(path, source, source_root, path_aliases, go_module, root)
     if b"\0" in source:
         raise CodeGraphParseError(f"binary source: {path}")
     try:

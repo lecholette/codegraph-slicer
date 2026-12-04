@@ -62,16 +62,23 @@ def _worker_init() -> None:
         pass
 
 
+def _extract_path(path, raw, packages, source_root, path_aliases, root, go_module=""):
+    args = (path, raw, packages, source_root)
+    if path_aliases is not None:
+        args = (*args, path_aliases)
+    if path.endswith(".rs"):
+        return extract_file(*args, root=root)
+    if path.endswith(".go"):
+        return extract_file(*args, go_module=go_module)
+    return extract_file(*args)
+
+
 def _extract_worker(task):
-    path, raw, packages, source_root, path_aliases, go_module = task
+    path, raw, packages, source_root, path_aliases, root, go_module = task
     try:
-        return (
-            path,
-            extract_file(
-                path, raw, packages, source_root, path_aliases, go_module
-            ),
-            None,
-        )
+        return path, _extract_path(
+            path, raw, packages, source_root, path_aliases, root, go_module
+        ), None
     except CodeGraphParseError as exc:
         return path, None, str(exc)
 
@@ -135,10 +142,14 @@ def _lang_group(path: str) -> str:
         return "go"
     if path.endswith(TS_JS_EXTENSIONS):
         return "ts"
+    if path.endswith(".rs"):
+        return "rust"
     return ""
 
 
-def _raw_stem_module(path: str, source_root: str, go_module: str = "") -> str:
+def _raw_stem_module(
+    path: str, source_root: str, root: str = "", go_module: str = ""
+) -> str:
     if path.endswith(".py"):
         return module_name(path, source_root)
     if path.endswith(TS_JS_EXTENSIONS):
@@ -149,6 +160,10 @@ def _raw_stem_module(path: str, source_root: str, go_module: str = "") -> str:
         from .go_extractor import go_module_name
 
         return go_module_name(path, go_module)
+    if path.endswith(".rs"):
+        from .rust_extractor import rust_module_name
+
+        return rust_module_name(path, source_root, root)
     p = PurePosixPath(path).with_suffix("").as_posix()
     for pfx in ("src/main/java/", "src/test/java/", "src/", "app/", "java/"):
         if p.startswith(pfx):
@@ -764,6 +779,7 @@ class GraphStore:
             "java_extractor.py",
             "ts_extractor.py",
             "go_extractor.py",
+            "rust_extractor.py",
             "store.py",
         ):
             source_path = Path(__file__).with_name(source_name)
@@ -777,6 +793,7 @@ class GraphStore:
             "tree-sitter-typescript",
             "tree-sitter-javascript",
             "tree-sitter-go",
+            "tree-sitter-rust",
             "tree-sitter-language-pack",
         ):
             try:
@@ -846,13 +863,15 @@ class GraphStore:
             if changed_set or deleted:
                 stem_groups: dict[str, set[str]] = defaultdict(set)
                 for p in (set(files) - set(skipped)) | set(old):
-                    stem_groups[_raw_stem_module(p, source_root, go_module)].add(p)
+                    stem_groups[
+                        _raw_stem_module(p, source_root, snapshot_root, go_module)
+                    ].add(p)
                 affected_stems = {
-                    _raw_stem_module(p, source_root, go_module)
+                    _raw_stem_module(p, source_root, snapshot_root, go_module)
                     for p in (changed_set | deleted)
                 }
                 for p, mod in old_modules.items():
-                    raw_m = _raw_stem_module(p, source_root, go_module)
+                    raw_m = _raw_stem_module(p, source_root, snapshot_root, go_module)
                     if mod != raw_m:
                         affected_stems.add(raw_m)
                         affected_stems.add(mod)
@@ -930,6 +949,7 @@ class GraphStore:
                                     packages,
                                     source_root,
                                     path_aliases,
+                                    snapshot_root,
                                     go_module,
                                 )
                             )
@@ -950,12 +970,13 @@ class GraphStore:
                     try:
                         raw = get_raw(path)
                         raw_cache.pop(path, None)
-                        raw_analysis = extract_file(
+                        raw_analysis = _extract_path(
                             path,
                             raw,
                             packages,
                             source_root,
                             path_aliases,
+                            snapshot_root,
                             go_module,
                         )
                     except CodeGraphParseError as exc:
@@ -971,7 +992,9 @@ class GraphStore:
             for path in sorted(set(old) & set(skipped)):
                 self.db.execute("DELETE FROM files WHERE path=?", (path,))
             if changed or removed:
-                self._rebind(source_root=source_root, go_module=go_module)
+                self._rebind(
+                    source_root=source_root, root=snapshot_root, go_module=go_module
+                )
             self.db.execute(
                 "INSERT INTO metadata(key,value) VALUES('engine_sha',?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -1142,7 +1165,7 @@ class GraphStore:
             ],
         )
 
-    def _rebind(self, source_root: str = "", go_module: str = ""):
+    def _rebind(self, source_root: str = "", root: str = "", go_module: str = ""):
         symbols = {
             row["symbol_id"]: row["kind"]
             for row in self.db.execute("SELECT symbol_id,kind FROM symbols")
@@ -1153,7 +1176,7 @@ class GraphStore:
         ts_modules = {row["module"] for row in file_rows if file_lang.get(row["path"]) == "ts"}
         lang_mod_map: dict[tuple[str, str], str] = {}
         for row in file_rows:
-            raw_mod = _raw_stem_module(row["path"], source_root, go_module)
+            raw_mod = _raw_stem_module(row["path"], source_root, root, go_module)
             if row["module"] != raw_mod:
                 lang_mod_map[(_lang_group(row["path"]), raw_mod)] = row["module"]
 

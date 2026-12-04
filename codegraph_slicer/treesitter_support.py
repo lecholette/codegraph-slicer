@@ -42,6 +42,10 @@ def _bundled_wheel_parser(grammar: str):
             import tree_sitter_go
 
             return Parser(Language(tree_sitter_go.language()))
+        if grammar == "rust":
+            import tree_sitter_rust
+
+            return Parser(Language(tree_sitter_rust.language()))
     except (ImportError, OSError, TypeError, ValueError, AttributeError, RuntimeError):
         return None
     return None
