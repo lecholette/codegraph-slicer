@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 import os
+import re
 from pathlib import Path
 import pwd
 
@@ -96,17 +97,8 @@ def _is_jsx_ampersand_error(node, data: bytes) -> bool:
     return False
 
 
-def _is_ts_import_type_error(node, data: bytes) -> bool:
-    # Only tolerate errors whose own span contains the import(...) type syntax,
-    # not errors that merely sit near an unrelated import( call.
-    return b"import(" in data[node.start_byte : node.end_byte]
-
-
 def _is_tolerated_error(node, data: bytes, grammar: str) -> bool:
-    """An ERROR node the TS grammar raises on valid code: `import(...)` type
-    syntax, or a bare `&` in TSX text."""
-    if grammar in {"ts", "typescript", "tsx"} and _is_ts_import_type_error(node, data):
-        return True
+    """An ERROR node the TS grammar raises on valid code: a bare `&` in TSX text."""
     return grammar == "tsx" and _is_jsx_ampersand_error(node, data)
 
 
@@ -137,13 +129,48 @@ def parse_tree(source: bytes, path: str, grammar: str):
     except UnicodeError as exc:
         raise CodeGraphParseError(f"cannot parse {path}: {exc}") from exc
     data = text.encode("utf-8")
-    tree = parser_for(grammar).parse(data)
-    if tree.root_node.has_error and (
-        grammar not in {"tsx", "typescript"}
-        or _has_non_jsx_syntax_error(tree.root_node, data, grammar)
-    ):
+    root = parse_ts_tolerant(data, grammar)
+    if root is None:
         raise CodeGraphParseError(f"cannot parse {path}: syntax error")
-    return text, data, tree.root_node
+    return text, data, root
+
+
+_TS_IMPORT_TYPE_RE = re.compile(rb"""import\(\s*(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')\s*\)""")
+
+
+def _mask_import_types(data: bytes) -> bytes:
+    """Replace each `import("...")` with an identifier of identical byte length."""
+    return _TS_IMPORT_TYPE_RE.sub(lambda m: b"I" + b"_" * (len(m.group()) - 1), data)
+
+
+def _tree_is_valid(root, data: bytes, grammar: str) -> bool:
+    if not root.has_error:
+        return True
+    return grammar in {"tsx", "typescript"} and not _has_non_jsx_syntax_error(
+        root, data, grammar
+    )
+
+
+def parse_ts_tolerant(data: bytes, grammar: str):
+    """Parse `data`; return the root node, or None when the source has a syntax error.
+
+    tree-sitter-typescript cannot parse `import("m").Foo` type queries. When a
+    TS/TSX parse fails, re-parse with each `import("...")` masked by a same-length
+    identifier; if that parse is clean the file is valid and the masked tree is
+    returned. Byte offsets are identical, so node spans still index the original
+    `data`. Limitation: in such a file, dynamic `import("x")` expressions are
+    identifiers in the tree (the extractor records no edges for them anyway).
+    """
+    root = parser_for(grammar).parse(data).root_node
+    if _tree_is_valid(root, data, grammar):
+        return root
+    if grammar not in {"tsx", "typescript"}:
+        return None
+    masked = _mask_import_types(data)
+    if masked == data:
+        return None
+    masked_root = parser_for(grammar).parse(masked).root_node
+    return masked_root if _tree_is_valid(masked_root, masked, grammar) else None
 
 
 def node_text(data: bytes, node) -> str:
