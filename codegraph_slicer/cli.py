@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import xml.sax.saxutils as _saxutils
 
+from codegraph_slicer import __version__
 from .ast_extractor import CodeGraphError, CodeGraphParseError, is_test_path
 from .delta import compute_delta, project_delta_v2, summarize_delta
 from .flow import FlowBudgetExceeded, FlowQueryError, UnsupportedFlowError, compact_flow_result
@@ -993,7 +994,7 @@ def main(argv=None):
         epilog=f"Full cookbook and limitations: {Path(__file__).resolve().parent.parent / 'HELP.md'}",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--version", action="version", version="%(prog)s 0.3.15")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sync = sub.add_parser(
         "sync",
