@@ -8,7 +8,7 @@ Ask a coding agent to change a method in a large repository and it can spend its
 
 Install the CLI and bundled skill, and your agent automatically checks repository structure before drowning in raw file reads. Small, straightforward tasks bypass slicing and go directly to the files; large monoliths and cross-package changes get structural context first—either from a fast local SQLite index (`sync` + `slice --db`) or immediately with zero upfront indexing via target-seeded lazy slicing (`slice --root .`).
 
-**`v0.3.17`** · Python 3.12+ · **Python, Java, TypeScript, JavaScript, and C#** · Apache 2.0
+**`v0.3.18`** · Python 3.12+ · **Python, Java, TypeScript, JavaScript, C#, Go, and Rust** · Apache 2.0
 
 ---
 
@@ -33,7 +33,7 @@ Install the CLI and bundled skill, and your agent automatically checks repositor
 ### Step 1: Install the CLI (Python 3.12+)
 
 ```sh
-uv tool install "git+https://github.com/lecholette/codegraph-slicer.git@v0.3.17"
+uv tool install "git+https://github.com/lecholette/codegraph-slicer.git@v0.3.18"
 ```
 
 ### Step 2: Install the Agent Skill (Pick Your Harness)
@@ -41,17 +41,17 @@ uv tool install "git+https://github.com/lecholette/codegraph-slicer.git@v0.3.17"
 ```sh
 # Claude Code:
 mkdir -p "$HOME/.claude/skills/codegraph-slicer" && \
-  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.17/.claude/skills/codegraph-slicer/SKILL.md" \
+  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.18/.claude/skills/codegraph-slicer/SKILL.md" \
   -o "$HOME/.claude/skills/codegraph-slicer/SKILL.md"
 
 # Cursor (Global):
 mkdir -p "$HOME/.cursor/skills/codegraph-slicer" && \
-  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.17/.claude/skills/codegraph-slicer/SKILL.md" \
+  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.18/.claude/skills/codegraph-slicer/SKILL.md" \
   -o "$HOME/.cursor/skills/codegraph-slicer/SKILL.md"
 
 # Codex (User):
 mkdir -p "$HOME/.codex/skills/codegraph-slicer" && \
-  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.17/.claude/skills/codegraph-slicer/SKILL.md" \
+  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.18/.claude/skills/codegraph-slicer/SKILL.md" \
   -o "$HOME/.codex/skills/codegraph-slicer/SKILL.md"
 ```
 
@@ -112,7 +112,7 @@ flowchart LR
 From the moment you install the CLI and skill, your agent follows a five-step structural workflow before reading large source files:
 
 1. **Index (`sync`) or Seed Lazily (`slice --root`)**:
-   - **`sync`**: Indexes Python (`.py`), Java (`.java`), TypeScript (`.ts`, `.tsx`), and JavaScript (`.js`, `.jsx`, `.mjs`, `.cjs`) source trees into a local SQLite graph in parallel (`~1s` on ~300-file repositories), pruning build/vendor directories (`node_modules`, `.git`, `build`, `target`, `.gradle`, `.next`, `dist`, `out`, `vendor`) in a single filesystem walk. Supports repeatable `--scope <dir>` for monorepo subtrees and `--skip-unparseable` for legacy files.
+   - **`sync`**: Indexes Python (`.py`), Java (`.java`), TypeScript (`.ts`, `.tsx`), JavaScript (`.js`, `.jsx`, `.mjs`, `.cjs`), C# (`.cs`), Go (`.go`), and Rust (`.rs`) source trees into a local SQLite graph in parallel (`~1s` on ~300-file repositories), pruning build/vendor directories (`node_modules`, `.git`, `build`, `target`, `.gradle`, `.next`, `dist`, `out`, `vendor`) in a single filesystem walk. Supports repeatable `--scope <dir>` for monorepo subtrees and `--skip-unparseable` for legacy files.
    - **`slice --root`**: On `10,000+`-file monorepos where you already have a target file or symbol anchor, explores only the seed file, its resolved imports/types (up to `--max-hops 2`), and grep-matched candidate callers (up to `--max-files 40`) in `~1–2s` with zero upfront database creation.
 2. **Orient & Route (`map --recommend-workflow` or `route`)**:
    - Evaluates repository scale, cross-file coupling, and monoliths (`>= 300` lines, `>= 15` definitions, or `CC >= 25`).
@@ -131,23 +131,23 @@ From the moment you install the CLI and skill, your agent follows a five-step st
 
 ### 1. Install the CLI
 
-Requires **Python 3.12+** (`3.12`, `3.13`, or `3.14`) and **Git** (to install from GitHub). Prebuilt grammar wheels for Java, TypeScript/TSX, and JavaScript (`tree-sitter`, `tree-sitter-java`, `tree-sitter-typescript`, `tree-sitter-javascript`) are installed automatically alongside standard library modules (`sqlite3`, `ast`), so parsing works 100% offline with zero runtime downloads or cache writes.
+Requires **Python 3.12+** (`3.12`, `3.13`, or `3.14`) and **Git** (to install from GitHub). Prebuilt grammar wheels for Java, TypeScript/TSX, JavaScript, C#, Go, and Rust (`tree-sitter`, `tree-sitter-java`, `tree-sitter-typescript`, `tree-sitter-javascript`, `tree-sitter-c-sharp`, `tree-sitter-go`, `tree-sitter-rust`) are installed automatically alongside standard library modules (`sqlite3`, `ast`), so parsing works 100% offline with zero runtime downloads or cache writes.
 
 ```sh
 # With uv (recommended):
-uv tool install "git+https://github.com/lecholette/codegraph-slicer.git@v0.3.17"
+uv tool install "git+https://github.com/lecholette/codegraph-slicer.git@v0.3.18"
 
 # Or upgrade an existing uv tool installation:
-uv tool install --force "git+https://github.com/lecholette/codegraph-slicer.git@v0.3.17"
+uv tool install --force "git+https://github.com/lecholette/codegraph-slicer.git@v0.3.18"
 
 # Or with pip:
-python3 -m pip install "git+https://github.com/lecholette/codegraph-slicer.git@v0.3.17"
+python3 -m pip install "git+https://github.com/lecholette/codegraph-slicer.git@v0.3.18"
 ```
 
 Verify installation:
 
 ```sh
-codegraph-slicer --version   # codegraph-slicer 0.3.17
+codegraph-slicer --version   # codegraph-slicer 0.3.18
 codegraph-slicer --help
 ```
 
@@ -164,7 +164,7 @@ The bundled [`SKILL.md`](.claude/skills/codegraph-slicer/SKILL.md) teaches your 
 
 ```sh
 mkdir -p "$HOME/.claude/skills/codegraph-slicer" && \
-  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.17/.claude/skills/codegraph-slicer/SKILL.md" \
+  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.18/.claude/skills/codegraph-slicer/SKILL.md" \
   -o "$HOME/.claude/skills/codegraph-slicer/SKILL.md"
 ```
 
@@ -173,12 +173,12 @@ mkdir -p "$HOME/.claude/skills/codegraph-slicer" && \
 ```sh
 # Global user skill:
 mkdir -p "$HOME/.cursor/skills/codegraph-slicer" && \
-  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.17/.claude/skills/codegraph-slicer/SKILL.md" \
+  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.18/.claude/skills/codegraph-slicer/SKILL.md" \
   -o "$HOME/.cursor/skills/codegraph-slicer/SKILL.md"
 
 # Or repository-scoped skill:
 mkdir -p .cursor/skills/codegraph-slicer && \
-  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.17/.claude/skills/codegraph-slicer/SKILL.md" \
+  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.18/.claude/skills/codegraph-slicer/SKILL.md" \
   -o .cursor/skills/codegraph-slicer/SKILL.md
 ```
 
@@ -187,12 +187,12 @@ mkdir -p .cursor/skills/codegraph-slicer && \
 ```sh
 # User-scoped skill:
 mkdir -p "$HOME/.codex/skills/codegraph-slicer" && \
-  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.17/.claude/skills/codegraph-slicer/SKILL.md" \
+  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.18/.claude/skills/codegraph-slicer/SKILL.md" \
   -o "$HOME/.codex/skills/codegraph-slicer/SKILL.md"
 
 # Or repository-scoped skill:
 mkdir -p .agents/skills/codegraph-slicer && \
-  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.17/.claude/skills/codegraph-slicer/SKILL.md" \
+  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.18/.claude/skills/codegraph-slicer/SKILL.md" \
   -o .agents/skills/codegraph-slicer/SKILL.md
 ```
 
@@ -200,7 +200,7 @@ mkdir -p .agents/skills/codegraph-slicer && \
 
 ```sh
 mkdir -p "$HOME/.gemini/skills/codegraph-slicer" && \
-  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.17/.claude/skills/codegraph-slicer/SKILL.md" \
+  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.18/.claude/skills/codegraph-slicer/SKILL.md" \
   -o "$HOME/.gemini/skills/codegraph-slicer/SKILL.md"
 ```
 
@@ -208,7 +208,7 @@ mkdir -p "$HOME/.gemini/skills/codegraph-slicer" && \
 
 ```sh
 mkdir -p "$HOME/.gemini/config/skills/codegraph-slicer" && \
-  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.17/.claude/skills/codegraph-slicer/SKILL.md" \
+  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.18/.claude/skills/codegraph-slicer/SKILL.md" \
   -o "$HOME/.gemini/config/skills/codegraph-slicer/SKILL.md"
 ```
 
@@ -216,7 +216,7 @@ mkdir -p "$HOME/.gemini/config/skills/codegraph-slicer" && \
 
 ```sh
 mkdir -p "$HOME/.config/opencode/skills/codegraph-slicer" && \
-  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.17/.claude/skills/codegraph-slicer/SKILL.md" \
+  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.18/.claude/skills/codegraph-slicer/SKILL.md" \
   -o "$HOME/.config/opencode/skills/codegraph-slicer/SKILL.md"
 ```
 
@@ -227,7 +227,7 @@ mkdir -p "$HOME/.config/opencode/skills/codegraph-slicer" && \
 Once `codegraph-slicer` is on your `PATH` and `SKILL.md` is placed in your harness's skill directory:
 
 1. **Zero-Config Automatic Triggering**:
-   - Your agent reads the `SKILL.md` description at session start and automatically invokes `codegraph-slicer` when you ask structural questions (*"who calls X"*, *"what breaks if I change Y"*) or assign multi-file engineering tasks in Python, Java, TypeScript, or JavaScript repositories.
+   - Your agent reads the `SKILL.md` description at session start and automatically invokes `codegraph-slicer` when you ask structural questions (*"who calls X"*, *"what breaks if I change Y"*) or assign multi-file engineering tasks in Python, Java, TypeScript, JavaScript, C#, Go, or Rust repositories.
 2. **Explicit Invocation (Optional)**:
    - In **Claude Code / Cursor / Antigravity / Gemini CLI**, you can also invoke the skill explicitly via `/codegraph-slicer` or mention it in your prompt (e.g., *"Use codegraph-slicer to slice the checkout handlers before editing"*).
 3. **Optional Team Repo Rule (`AGENTS.md` or `CLAUDE.md`)**:
@@ -344,7 +344,7 @@ codegraph-slicer delta --base-db "$GRAPH" --head-db /tmp/head.sqlite \
 
 ## Using codegraph-slicer and datagraph-slicer Together
 
-A lot of data bugs have two halves: the application code that runs a query, and the warehouse model it reads. [`codegraph-slicer`](https://github.com/lecholette/codegraph-slicer) indexes the code (Python, Java, TypeScript, JavaScript). [`datagraph-slicer`](https://github.com/lecholette/datagraph-slicer) indexes the warehouse (`dbt` models, SQL, `DDL.csv`, Snowflake Semantic Views, Cortex Analyst YAML). Use both when a change crosses that line, for example renaming or retyping a column, changing a model's grain, deprecating a table, or tracing a wrong number in an API response back to its source.
+A lot of data bugs have two halves: the application code that runs a query, and the warehouse model it reads. [`codegraph-slicer`](https://github.com/lecholette/codegraph-slicer) indexes the code (Python, Java, TypeScript, JavaScript, C#, Go, Rust). [`datagraph-slicer`](https://github.com/lecholette/datagraph-slicer) indexes the warehouse (`dbt` models, SQL, `DDL.csv`, Snowflake Semantic Views, Cortex Analyst YAML). Use both when a change crosses that line, for example renaming or retyping a column, changing a model's grain, deprecating a table, or tracing a wrong number in an API response back to its source.
 
 ### Why you need both
 
@@ -373,7 +373,7 @@ datagraph-slicer impact fct_orders --db "$DATAGRAPH_DB"
 
 # The bridge: find the code that names the table, plus each downstream model impact listed
 # (also try the schema-qualified name and any ORM class)
-grep -rnwE 'fct_orders|<downstream_model>' --include='*.py' --include='*.java' --include='*.ts' --include='*.js' .
+grep -rnwE 'fct_orders|<downstream_model>' --include='*.py' --include='*.java' --include='*.ts' --include='*.js' --include='*.cs' --include='*.go' --include='*.rs' .
 
 # Code side: transitive callers of each function the grep found (a single slice only shows direct callers)
 codegraph-slicer impact app/revenue.py:load_revenue --db "$CODEGRAPH_DB" --max-depth 3 --format markdown

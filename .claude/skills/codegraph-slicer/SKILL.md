@@ -2,9 +2,9 @@
 name: codegraph-slicer
 description: >-
   Proactively use whenever `codegraph-slicer` is installed and you are implementing features, fixing bugs,
-  refactoring, debugging, or answering structural questions in any Python (.py), Java (.java), TypeScript (.ts, .tsx),
+  refactoring, debugging, or answering structural questions in any Python (.py), Java (.java), C# (.cs), Go (.go), Rust (.rs), TypeScript (.ts, .tsx),
   or JavaScript (.js, .jsx, .mjs, .cjs) codebase—before reading large source files (>=300 lines) or grepping across
-  packages. Static code graph (`v0.3.17`): sync, map (--recommend-workflow), route, slice (--db or zero-setup --root
+  packages. Static code graph (`v0.3.18`): sync, map (--recommend-workflow), route, slice (--db or zero-setup --root
   lazy mode, --outline --format hybrid, --contracts), impact, flow, and delta. Not for runtime behavior or running tests.
   Pairs with `datagraph-slicer` when code queries warehouse tables/dbt models (link by table name).
 ---
@@ -12,12 +12,12 @@ description: >-
 # codegraph-slicer
 
 Requires `codegraph-slicer` on `PATH` and Python 3.12+. Do not run `pip install` to reinstall `codegraph-slicer`.
-Indexes Python (`.py`), Java (`.java`), TypeScript (`.ts`, `.tsx`), and JavaScript (`.js`, `.jsx`, `.mjs`, `.cjs`) source trees.
+Indexes Python (`.py`), Java (`.java`), TypeScript (`.ts`, `.tsx`), JavaScript (`.js`, `.jsx`, `.mjs`, `.cjs`), C# (`.cs`), Go (`.go`), and Rust (`.rs`) source trees.
 Full cookbook: `codegraph-slicer --help` and `codegraph-slicer <command> --help`.
 
 ## Proactive Activation Rule (When Installed)
 
-Whenever `codegraph-slicer` is on `PATH` (`command -v codegraph-slicer`) and your task involves implementing features, fixing bugs, refactoring, debugging, or answering structural questions in a Python (`.py`), Java (`.java`), TypeScript (`.ts`, `.tsx`), or JavaScript (`.js`, `.jsx`, `.mjs`, `.cjs`) repository, **proactively use `codegraph-slicer` at the start of the task** before reading large source files (`>= 300` lines) or running broad `grep`/`find` sweeps—even when the user does not explicitly mention `codegraph-slicer`.
+Whenever `codegraph-slicer` is on `PATH` (`command -v codegraph-slicer`) and your task involves implementing features, fixing bugs, refactoring, debugging, or answering structural questions in a Python (`.py`), Java (`.java`), TypeScript (`.ts`, `.tsx`), JavaScript (`.js`, `.jsx`, `.mjs`, `.cjs`), C# (`.cs`), Go (`.go`), or Rust (`.rs`) repository, **proactively use `codegraph-slicer` at the start of the task** before reading large source files (`>= 300` lines) or running broad `grep`/`find` sweeps—even when the user does not explicitly mention `codegraph-slicer`.
 
 ## Quick Start
 
@@ -78,7 +78,7 @@ Errors go to stderr with exit 2. An empty result is exit 0.
 ## Commands
 
 - **In graph-eligible repositories, do not browse or read entire large module files (`>= 300` lines or `>= 15` definitions)** when sliced anchors are known. Query anchors directly with `codegraph-slicer slice ... --format xml` for bounded, token-efficient method context (including enclosing class field/constructor preambles and same-file helper bodies `<= 40` lines).
-- **Skip `slice` and `delta`** for compact repositories (`< 30` files and `< 5,000` LOC, or Python `< 50` files and `< 7,500` LOC), when modifying `> 30%` of existing source files, when all target files are already known and `< 300` lines and `< 15` definitions each, or for languages outside Python/Java/TypeScript/JavaScript.
+- **Skip `slice` and `delta`** for compact repositories (`< 30` files and `< 5,000` LOC, or Python `< 50` files and `< 7,500` LOC), when modifying `> 30%` of existing source files, when all target files are already known and `< 300` lines and `< 15` definitions each, or for languages outside Python/Java/TypeScript/JavaScript/C#/Go/Rust.
 - Orient: `codegraph-slicer map --db "$GRAPH" --recommend-workflow --seed package.module --format markdown` (default budget 2000; a large seed file may need `--max-tokens 8000`)
 - Plan workflow & localize anchors (`<25` ms): `codegraph-slicer route --db "$GRAPH" --prompt "<task>" --format json`
 - One function/method with its types, production callers and callees: `codegraph-slicer slice --db "$GRAPH" package.module:func --format xml` (use `--outline` or `impact` to include test callers)
@@ -109,7 +109,7 @@ Anchors: `pkg.mod:qualname`, `pkg.mod:` (whole module), `path/file.py:qualname`,
 
 **The link is the table or model name, and neither tool follows it.** `codegraph-slicer` doesn't parse SQL inside string literals, so a query like `"SELECT ... FROM fct_orders"` shows up only as an unresolved `?conn.execute(...)` diagnostic, and `route --prompt "change fct_orders"` returns no anchors. `datagraph-slicer impact` lists downstream dbt models, Semantic Views, Cortex Agents, and liveboards, but not application callers. You bridge the two by hand:
 
-- **Data → code** (a table, model, or column is changing): run `datagraph-slicer impact <model> --db "$DATAGRAPH_DB"` for the warehouse blast radius, then `grep -rnw '<model_name>' --include='*.py' --include='*.java' --include='*.ts' --include='*.js' .` for the model and every downstream model `impact` lists (also try the schema-qualified name and any ORM model/class that maps the table) to find the code call sites. Run `codegraph-slicer impact <anchor> --max-depth 3` on each enclosing function for transitive callers; one `slice` only shows direct callers.
+- **Data → code** (a table, model, or column is changing): run `datagraph-slicer impact <model> --db "$DATAGRAPH_DB"` for the warehouse blast radius, then `grep -rnw '<model_name>' --include='*.py' --include='*.java' --include='*.ts' --include='*.js' --include='*.cs' --include='*.go' --include='*.rs' .` for the model and every downstream model `impact` lists (also try the schema-qualified name and any ORM model/class that maps the table) to find the code call sites. Run `codegraph-slicer impact <anchor> --max-depth 3` on each enclosing function for transitive callers; one `slice` only shows direct callers.
 - **Code → data** (a function issues SQL or calls an ORM model): read the table names out of the `slice` body or its `?` diagnostics, then run `datagraph-slicer slice <table> --db "$DATAGRAPH_DB" --format xml` for grain, keys, invariants, and the model's SQL, or `datagraph-slicer flow <model>.<col> --direction backward` to see where a column's value comes from.
 - **Keep two databases.** Each tool has its own schema; never point both at one SQLite file. Use `CODEGRAPH_DB` and `DATAGRAPH_DB`, and run both `sync`s from the same repo root so paths line up.
 - **PRs that touch both sides:** run `codegraph-slicer delta` for code structure and `datagraph-slicer delta --base origin/main --head HEAD --workspace . --fail-on breaking` for metric drift, dropped filters, and PII. Neither one covers the other's side.

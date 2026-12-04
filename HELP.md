@@ -652,6 +652,24 @@ module (`pkg.Name = x`), module `__getattr__`, and `sys.modules` replacement.
 not exact model tokenizer counts. No speed or fixed compression-ratio guarantee
 is made.
 
+### Go and Rust
+
+- Go module ids come from `go.mod` plus the package directory
+  (`example.com/m/pkg`). Every `.go` file in a directory shares that one
+  module id, as Go packages do. Without a root `go.mod`, the directory name is
+  used.
+- A Go type gets an `INHERITS` edge to each in-repo interface whose required
+  methods its method set covers, pointer receivers included. Satisfaction is
+  structural, so no `implements` clause is needed.
+- Rust module ids are the crate name from the nearest `Cargo.toml` plus the
+  module path (`grep_cli.process`). When no `Cargo.toml` can be read, the crate
+  name comes from the `crates/<name>/src` or `<name>/src` layout.
+- `impl Trait for Type` gives `Type` an `INHERITS` edge to the trait.
+- Files pulled in only by `#[cfg(test)] mod name;` count as tests, like
+  `_test.go` files.
+- `READS` edges (method to field) and the `field_readers` slice section cover
+  Go and Rust, as well as Java, TypeScript and Python.
+
 ### C# limits
 
 Known static-analysis limits of the C# extractor:
