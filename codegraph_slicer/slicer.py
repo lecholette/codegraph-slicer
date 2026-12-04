@@ -2178,6 +2178,50 @@ def _condense_or_drop_depth2_types(
     return required
 
 
+def _implementor_entries(store, chosen) -> list[dict]:
+    implementors: dict[str, dict] = {}
+    for sid, row in sorted(chosen.items()):
+        if row["kind"] != "class":
+            continue
+        for related in store.rows(
+            """SELECT s.* FROM symbols s JOIN edges e
+                ON s.symbol_id=e.source_id WHERE e.target_id=? AND e.kind='INHERITS'""",
+            (sid,),
+        ):
+            if related["symbol_id"] not in chosen:
+                implementors[related["symbol_id"]] = related
+    return [
+        _slice_item(r, False)
+        for r in sorted(
+            implementors.values(),
+            key=lambda r: (r["file_path"], r["start_line"], r["symbol_id"]),
+        )
+    ]
+
+
+def _ordered_sections(
+    types_and_schemas: list,
+    upstream_callers: list,
+    target_implementations: list,
+    downstream_dependencies: list,
+    implementors: list,
+) -> dict:
+    if not implementors:
+        return {
+            "types_and_schemas": types_and_schemas,
+            "upstream_callers": upstream_callers,
+            "target_implementations": target_implementations,
+            "downstream_dependencies": downstream_dependencies,
+        }
+    return {
+        "types_and_schemas": types_and_schemas,
+        "upstream_callers": upstream_callers,
+        "target_implementations": target_implementations,
+        "implementors": implementors,
+        "downstream_dependencies": downstream_dependencies,
+    }
+
+
 def _verified_overflow_budget(
     store,
     anchors,
@@ -2330,6 +2374,14 @@ def _slice_context_in_snapshot(
             ):
                 if related["symbol_id"] not in chosen and related["symbol_id"] not in types:
                     callees[related["symbol_id"]] = related
+
+    sections = _ordered_sections(
+        sections["types_and_schemas"],
+        sections["upstream_callers"],
+        sections["target_implementations"],
+        sections["downstream_dependencies"],
+        _implementor_entries(store, chosen),
+    )
 
     def _is_enclosed_by_chosen(cand_row) -> bool:
         if f"{cand_row['module']}:" in chosen:

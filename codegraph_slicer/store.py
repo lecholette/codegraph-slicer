@@ -333,6 +333,23 @@ def git_env() -> dict[str, str]:
     return env
 
 
+def _constructor_call_edges(
+    kind: str,
+    source_file: str,
+    source_id: str,
+    target: str,
+    line: int,
+    symbols: dict[str, str],
+) -> list[tuple[str, str, str, str, int]]:
+    if kind != "CALLS" or symbols.get(target) != "class":
+        return []
+    short = target.rpartition(":")[2].rpartition(".")[2] or target.rpartition(":")[2]
+    for ctor_id in (f"{target}.{short}", f"{target}.constructor"):
+        if ctor_id in symbols:
+            return [(source_file, source_id, ctor_id, kind, line)]
+    return []
+
+
 def _arity_ok(req: tuple[int, int | None], cand: tuple[int, int | None]) -> bool:
     r_min, _ = req
     c_min, c_max = cand
@@ -1154,6 +1171,16 @@ class GraphStore:
                         target,
                         row["kind"],
                         row["line"],
+                    )
+                )
+                resolved_edge_rows.extend(
+                    _constructor_call_edges(
+                        row["kind"],
+                        row["source_file"],
+                        row["source_id"],
+                        target,
+                        row["line"],
+                        symbols,
                     )
                 )
         if resolved_edge_rows:

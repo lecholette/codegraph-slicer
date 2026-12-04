@@ -291,6 +291,18 @@ def _xml_coverage(coverage: dict) -> list[str]:
     return lines
 
 
+def _markdown_section_order(names: list[str]) -> tuple[list[str], bool]:
+    has_targets = "target_implementations" in names
+    if has_targets:
+        names = ["target_implementations"] + [
+            name for name in names if name != "target_implementations"
+        ]
+    if "implementors" in names:
+        names = [name for name in names if name != "implementors"]
+        names.insert(1 if has_targets else 0, "implementors")
+    return names, has_targets
+
+
 def _markdown_coverage(coverage: dict) -> str:
     cov = _CoverageView.from_dict(coverage)
     lines = [
@@ -936,10 +948,8 @@ def render_markdown_report(result):
                 for name, count in result["omitted"].items()
             )
             omission_blocks.append(result["retrieve_details"])
-        names = list(result["sections"])
-        if "target_implementations" in names:
-            names = ["target_implementations"] + [name for name in names if name != "target_implementations"]
-        else:
+        names, has_targets = _markdown_section_order(list(result["sections"]))
+        if not has_targets:
             blocks.extend(omission_blocks)
         for name in names:
             items = result["sections"][name]

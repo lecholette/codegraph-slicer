@@ -1516,4 +1516,177 @@ def test_batched_parallel_sync_skips_swagger_ui_and_indexes_over_threshold(tmp_p
         assert res2["cached_files"] == 70
 
 
+def _impact_caller_ids(result):
+    callers = result["callers"]
+    if isinstance(callers, dict):
+        idx = callers["columns"].index("symbol")
+        return {row[idx] for row in callers["rows"]}
+    return {row["symbol"] for row in callers}
+
+
+def test_java_slice_lists_interface_implementors(tmp_path):
+    root = tmp_path / "java_impl"
+    _write(
+        root,
+        {
+            "src/main/java/com/acme/spi/Strategy.java": """package com.acme.spi;
+
+public interface Strategy {
+    void run();
+}
+""",
+            "src/main/java/com/acme/spi/AlphaStrategy.java": """package com.acme.spi;
+
+public class AlphaStrategy implements Strategy {
+    @Override
+    public void run() {
+    }
+}
+""",
+            "src/main/java/com/acme/spi/BetaStrategy.java": """package com.acme.spi;
+
+public class BetaStrategy implements Strategy {
+    @Override
+    public void run() {
+    }
+}
+""",
+        },
+    )
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        result = slice_context(store, ["com.acme.spi.Strategy:Strategy"], max_tokens=4000)
+
+    assert "implementors" in result["sections"]
+    entries = result["sections"]["implementors"]
+    assert [entry["symbol"] for entry in entries] == [
+        "com.acme.spi.AlphaStrategy:AlphaStrategy",
+        "com.acme.spi.BetaStrategy:BetaStrategy",
+    ]
+    for entry in entries:
+        header, _, body = entry["text"].partition("\n")
+        assert header.startswith("src/main/java/com/acme/spi/")
+        assert header.rsplit(":", 1)[1].replace("-", "").isdigit()
+        assert "implements Strategy" in body
+
+
+def test_typescript_slice_lists_interface_implementors(tmp_path):
+    root = tmp_path / "ts_impl"
+    _write(
+        root,
+        {
+            "src/spi/strategy.ts": """export interface Strategy {
+  run(): void;
+}
+""",
+            "src/spi/alpha_strategy.ts": """import { Strategy } from './strategy';
+
+export class AlphaStrategy implements Strategy {
+  run(): void {
+  }
+}
+""",
+            "src/spi/beta_strategy.ts": """import { Strategy } from './strategy';
+
+export class BetaStrategy implements Strategy {
+  run(): void {
+  }
+}
+""",
+        },
+    )
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        result = slice_context(store, ["spi.strategy:Strategy"], max_tokens=4000)
+
+    assert "implementors" in result["sections"]
+    entries = result["sections"]["implementors"]
+    assert [entry["symbol"] for entry in entries] == [
+        "spi.alpha_strategy:AlphaStrategy",
+        "spi.beta_strategy:BetaStrategy",
+    ]
+    for entry in entries:
+        header, _, body = entry["text"].partition("\n")
+        assert header.startswith("src/spi/")
+        assert "implements Strategy" in body
+
+
+def test_java_constructor_call_edges_extend_impact(tmp_path):
+    root = tmp_path / "java_ctor"
+    _write(
+        root,
+        {
+            "src/main/java/pkg/Registry.java": """package pkg;
+
+public class Registry {
+    public Registry() {
+        this.register();
+    }
+
+    public void register() {
+    }
+}
+""",
+            "src/main/java/pkg/Boot.java": """package pkg;
+
+public class Boot {
+    public void start() {
+        Registry reg = new Registry();
+    }
+}
+""",
+        },
+    )
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        calls = {
+            (row["source_id"], row["target_id"])
+            for row in store.rows("SELECT source_id,target_id FROM edges WHERE kind='CALLS'")
+        }
+        result = query_call_impact(store, "pkg.Registry:Registry.register", max_depth=2)
+
+    assert ("pkg.Boot:Boot.start", "pkg.Registry:Registry") in calls
+    assert ("pkg.Boot:Boot.start", "pkg.Registry:Registry.Registry") in calls
+    caller_ids = _impact_caller_ids(result)
+    assert "pkg.Registry:Registry.Registry" in caller_ids
+    assert "pkg.Boot:Boot.start" in caller_ids
+
+
+def test_typescript_constructor_call_edges_extend_impact(tmp_path):
+    root = tmp_path / "ts_ctor"
+    _write(
+        root,
+        {
+            "src/registry.ts": """export class B {
+  register(): void {
+  }
+
+  constructor() {
+    this.register();
+  }
+}
+""",
+            "src/boot.ts": """import { B } from './registry';
+
+export function start(): void {
+  const b = new B();
+}
+""",
+        },
+    )
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        calls = {
+            (row["source_id"], row["target_id"])
+            for row in store.rows("SELECT source_id,target_id FROM edges WHERE kind='CALLS'")
+        }
+        result = query_call_impact(store, "registry:B.register", max_depth=2)
+
+    assert ("boot:start", "registry:B") in calls
+    assert ("boot:start", "registry:B.constructor") in calls
+    caller_ids = _impact_caller_ids(result)
+    assert "registry:B.constructor" in caller_ids
+    assert "boot:start" in caller_ids
+
+
 
