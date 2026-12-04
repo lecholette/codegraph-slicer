@@ -293,13 +293,12 @@ def _xml_coverage(coverage: dict) -> list[str]:
 
 def _markdown_section_order(names: list[str]) -> tuple[list[str], bool]:
     has_targets = "target_implementations" in names
-    if has_targets:
-        names = ["target_implementations"] + [
-            name for name in names if name != "target_implementations"
-        ]
-    if "implementors" in names:
-        names = [name for name in names if name != "implementors"]
-        names.insert(1 if has_targets else 0, "implementors")
+    priority = [
+        name
+        for name in ("target_implementations", "implementors", "field_readers")
+        if name in names
+    ]
+    names = priority + [name for name in names if name not in priority]
     return names, has_targets
 
 

@@ -570,6 +570,202 @@ _JSDOC_RETURN_RE = re.compile(r"@returns?\s+\{([^}]+)\}")
 _JSDOC_TYPE_RE = re.compile(r"@type\s+\{([^}]+)\}")
 
 
+_TS_PROPERTY_MODIFIERS = {"accessibility_modifier", "readonly", "override_modifier"}
+
+
+def _ts_type_decl_name(data: bytes, node) -> str | None:
+    ident = child_of_type(node, "type_identifier", "identifier")
+    if ident is not None:
+        return node_text(data, ident)
+    parent = node.parent
+    if parent is not None and parent.type == "export_statement" and any(
+        child.type == "default" for child in parent.children
+    ):
+        return "default"
+    return None
+
+
+def _ts_param_property_idents(data: bytes, member) -> list:
+    mident = child_of_type(member, "property_identifier", "identifier")
+    if mident is None or node_text(data, mident) != "constructor":
+        return []
+    params = child_of_type(member, "formal_parameters")
+    if params is None:
+        return []
+    idents = []
+    for param in params.children:
+        if not any(child.type in _TS_PROPERTY_MODIFIERS for child in param.children):
+            continue
+        pident = child_of_type(param, "identifier")
+        if pident is None:
+            asgn = child_of_type(param, "assignment_pattern")
+            pident = child_of_type(asgn, "identifier") if asgn is not None else None
+        if pident is not None:
+            idents.append((param, pident))
+    return idents
+
+
+def _ts_member_field_names(data: bytes, member) -> set[str]:
+    if member.type in {"public_field_definition", "property_signature"}:
+        pident = child_of_type(
+            member, "property_identifier", "private_property_identifier", "identifier"
+        )
+        return {node_text(data, pident)} if pident is not None else set()
+    if member.type == "method_definition":
+        return {
+            node_text(data, pident)
+            for _, pident in _ts_param_property_idents(data, member)
+        }
+    return set()
+
+
+def _ts_member_field_symbols(data: bytes, member, class_sid: str, lines) -> dict:
+    names = _ts_member_field_names(data, member)
+    if not names:
+        return {}
+    param_nodes = dict(
+        (node_text(data, pident), param)
+        for param, pident in _ts_param_property_idents(data, member)
+    )
+    out: dict = {}
+    for fname in sorted(names):
+        node = param_nodes.get(fname, member)
+        s_line = start_line(node)
+        e_line = end_line(node)
+        sid = f"{class_sid}.{fname}"
+        out[sid] = Symbol(
+            sid,
+            "field",
+            signature_before_body(data, node, None),
+            "\n".join(lines[s_line - 1 : e_line]),
+            s_line,
+            e_line,
+            1,
+        )
+    return out
+
+
+def _ts_walk_type_decls(root):
+    stack = [child for child in reversed(root.children)]
+    while stack:
+        node = stack.pop()
+        if node.type not in _TS_TYPE_NODES:
+            stack.extend(child for child in reversed(node.children))
+            continue
+        body = child_of_type(node, "class_body", "interface_body", "enum_body")
+        yield node, body
+        if body is not None:
+            stack.extend(member for member in reversed(body.children))
+
+
+def _ts_field_index(data: bytes, root, module: str, lines) -> tuple[dict[str, set[str]], list]:
+    """Field names per class and field symbols for the file."""
+    field_names: dict[str, set[str]] = {}
+    field_symbols: dict = {}
+    for node, body in _ts_walk_type_decls(root):
+        name = _ts_type_decl_name(data, node)
+        if name is None or body is None:
+            continue
+        class_sid = f"{module}:{name}"
+        names = set(field_names.get(class_sid, ()))
+        for member in body.children:
+            names |= _ts_member_field_names(data, member)
+            field_symbols.update(_ts_member_field_symbols(data, member, class_sid, lines))
+        field_names[class_sid] = names
+    return field_names, list(field_symbols.values())
+
+
+def _ts_write_target_ids(desc) -> set[int]:
+    if desc.type in {"assignment_expression", "augmented_assignment_expression"} and desc.children:
+        return {node.id for node in descendants(desc.children[0])}
+    if desc.type == "update_expression":
+        return {node.id for node in descendants(desc)}
+    if desc.type == "variable_declarator" and desc.children:
+        return {desc.children[0].id}
+    return set()
+
+
+def _ts_member_receiver_sid(obj, data: bytes, field_types, resolve_ref) -> str | None:
+    inner_prop = child_of_type(obj, "property_identifier", "private_property_identifier")
+    inner_obj = obj.children[0] if obj.children else None
+    if inner_prop is None or inner_obj is None or inner_obj.type != "this":
+        return None
+    declared = field_types.get(node_text(data, inner_prop))
+    return resolve_ref(declared) if declared else None
+
+
+def _ts_name_receiver_sid(obj, data: bytes, field_types, local_types, resolve_ref) -> str | None:
+    rname = node_text(data, obj)
+    declared = local_types.get(rname) or field_types.get(rname)
+    if not declared or declared in {"?", "__unannotated__", "__closure__"}:
+        return None
+    if declared.startswith("__ret__"):
+        return None
+    resolved = resolve_ref(declared)
+    return None if resolved.startswith("?") else resolved
+
+
+def _ts_read_receiver_sid(obj, data: bytes, field_types, local_types, resolve_ref) -> str | None:
+    if obj.type == "member_expression":
+        return _ts_member_receiver_sid(obj, data, field_types, resolve_ref)
+    if obj.type == "identifier":
+        return _ts_name_receiver_sid(obj, data, field_types, local_types, resolve_ref)
+    return None
+
+
+def _ts_is_call_callee(node) -> bool:
+    parent = node.parent
+    return (
+        parent is not None
+        and parent.type == "call_expression"
+        and parent.children
+        and parent.children[0].id == node.id
+    )
+
+
+def _ts_read_edge_for_node(
+    node, write_ids, class_sid, data, field_types, local_types, field_names_by_sid, resolve_ref
+) -> tuple[str, int] | None:
+    if node.type != "member_expression" or node.id in write_ids:
+        return None
+    if _ts_is_call_callee(node):
+        return None
+    prop = child_of_type(node, "property_identifier", "private_property_identifier")
+    obj = node.children[0] if node.children else None
+    if prop is None or obj is None:
+        return None
+    fname = node_text(data, prop)
+    owner_sid = class_sid if obj.type == "this" else _ts_read_receiver_sid(
+        obj, data, field_types, local_types, resolve_ref
+    )
+    if owner_sid and fname in field_names_by_sid.get(owner_sid, ()):
+        return (f"{owner_sid}.{fname}", start_line(node))
+    return None
+
+
+def _ts_read_edges(
+    root_node, owner_sid, class_sid, data, field_types, local_types, field_names_by_sid, resolve_ref
+) -> list:
+    write_ids: set[int] = set()
+    for desc in scoped_descendants(root_node, _TS_TYPE_NODES):
+        write_ids |= _ts_write_target_ids(desc)
+    out = []
+    for desc in scoped_descendants(root_node, _TS_TYPE_NODES):
+        found = _ts_read_edge_for_node(
+            desc,
+            write_ids,
+            class_sid,
+            data,
+            field_types,
+            local_types,
+            field_names_by_sid,
+            resolve_ref,
+        )
+        if found is not None:
+            out.append(Edge(owner_sid, found[0], "READS", found[1]))
+    return out
+
+
 def extract_typescript_file(
     path: str,
     source: bytes,
@@ -582,6 +778,7 @@ def extract_typescript_file(
     lines = split_source_lines(text)
     file_is_test = is_test_path(path)
     aliases_cfg = path_aliases or {}
+    field_names_by_sid, field_symbols = _ts_field_index(data, root, module, lines)
 
     symbols: list[Symbol] = []
     symbol_index: dict[str, int] = {}
@@ -1298,6 +1495,18 @@ def extract_typescript_file(
                     superclass_target,
                     tparams,
                 )
+        edges.extend(
+            _ts_read_edges(
+                body_node,
+                owner_sid,
+                class_sid,
+                data,
+                field_types,
+                local_types,
+                field_names_by_sid,
+                resolve_ref,
+            )
+        )
 
     def _handle_ts_call(
         call_node,
@@ -1978,6 +2187,7 @@ def extract_typescript_file(
     for msid, rt in method_return_types:
         edges.append(Edge(msid, resolve_ref(rt), "RETURN_TYPE", 0))
 
+    symbols.extend(field_symbols)
     skeleton = build_brace_skeleton(data, block_nodes)
     symbols.insert(
         0, Symbol(f"{module}:", "module", module, text, 1, max(1, len(lines)), 1)

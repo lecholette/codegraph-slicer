@@ -1690,3 +1690,108 @@ export function start(): void {
 
 
 
+
+
+def test_java_field_reads_indexed_and_sliced(tmp_path):
+    root = tmp_path / "java_reads"
+    _write(
+        root,
+        {
+            "src/main/java/pkg/Widget.java": """package pkg;
+
+public class Widget {
+    private int total;
+
+    public int readViaThis() {
+        return this.total;
+    }
+
+    public int readBare() {
+        return total + 1;
+    }
+
+    public void reset(int value) {
+        this.total = value;
+    }
+}
+""",
+        },
+    )
+    field_sid = "pkg.Widget:Widget.total"
+    readers = {
+        ("pkg.Widget:Widget.readViaThis", field_sid),
+        ("pkg.Widget:Widget.readBare", field_sid),
+    }
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        field_kinds = {
+            row["symbol_id"]: row["kind"]
+            for row in store.rows("SELECT symbol_id, kind FROM symbols WHERE kind='field'")
+        }
+        read_edges = {
+            (row["source_id"], row["target_id"])
+            for row in store.rows("SELECT source_id, target_id FROM edges WHERE kind='READS'")
+        }
+        field_slice = slice_context(store, [field_sid], max_tokens=4000)
+        class_slice = slice_context(store, ["pkg.Widget:Widget"], max_tokens=4000)
+
+    assert field_kinds == {field_sid: "field"}
+    assert read_edges == readers
+    field_text = field_slice["sections"]["field_readers"][0]["text"]
+    assert "Widget.readViaThis" in field_text
+    assert "Widget.readBare" in field_text
+    assert "Widget.reset" not in field_text
+    class_text = class_slice["sections"]["field_readers"][0]["text"]
+    assert class_text == field_text
+
+
+def test_typescript_field_reads_indexed_and_sliced(tmp_path):
+    root = tmp_path / "ts_reads"
+    _write(
+        root,
+        {
+            "src/widget.ts": """export class Widget {
+  private total: number = 0;
+
+  readViaThis(): number {
+    return this.total;
+  }
+
+  readThroughLocal(): number {
+    const other = new Widget();
+    return other.total;
+  }
+
+  reset(value: number): void {
+    this.total = value;
+  }
+}
+""",
+        },
+    )
+    field_sid = "widget:Widget.total"
+    readers = {
+        ("widget:Widget.readViaThis", field_sid),
+        ("widget:Widget.readThroughLocal", field_sid),
+    }
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        field_kinds = {
+            row["symbol_id"]: row["kind"]
+            for row in store.rows("SELECT symbol_id, kind FROM symbols WHERE kind='field'")
+        }
+        read_edges = {
+            (row["source_id"], row["target_id"])
+            for row in store.rows("SELECT source_id, target_id FROM edges WHERE kind='READS'")
+        }
+        field_slice = slice_context(store, [field_sid], max_tokens=4000)
+        class_slice = slice_context(store, ["widget:Widget"], max_tokens=4000)
+
+    assert field_kinds == {field_sid: "field"}
+    assert read_edges == readers
+    field_text = field_slice["sections"]["field_readers"][0]["text"]
+    assert "Widget.readViaThis" in field_text
+    assert "Widget.readThroughLocal" in field_text
+    assert "Widget.reset" not in field_text
+    class_text = class_slice["sections"]["field_readers"][0]["text"]
+    assert class_text == field_text

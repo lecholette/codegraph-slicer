@@ -2199,27 +2199,86 @@ def _implementor_entries(store, chosen) -> list[dict]:
     ]
 
 
+def _chosen_field_rows(store, chosen) -> list[tuple[str, str, int, int, str]]:
+    """(field symbol id, file, start line, end line, signature) for chosen fields/classes."""
+    fields: dict[str, tuple[str, int, int, str]] = {}
+    for sid, row in sorted(chosen.items()):
+        if row["kind"] == "field":
+            fields[sid] = (
+                row["file_path"],
+                row["start_line"],
+                row["end_line"],
+                row["signature"],
+            )
+            continue
+        if row["kind"] != "class":
+            continue
+        for frow in store.rows(
+            """SELECT * FROM symbols WHERE file_path=? AND kind='field'
+               AND start_line>=? AND end_line<=? ORDER BY start_line, symbol_id""",
+            (row["file_path"], row["start_line"], row["end_line"]),
+        ):
+            if frow["qualname"].rpartition(".")[0] == row["qualname"]:
+                fields[frow["symbol_id"]] = (
+                    frow["file_path"],
+                    frow["start_line"],
+                    frow["end_line"],
+                    frow["signature"],
+                )
+    return [(sid, *fields[sid]) for sid in sorted(fields, key=lambda s: (fields[s][0], fields[s][1], s))]
+
+
+def _field_reader_lines(store, field_sid: str, location: tuple[str, int, int, str]) -> list[str]:
+    file_path, start_line, end_line, signature = location
+    readers = store.rows(
+        """SELECT s.symbol_id AS symbol_id, s.file_path AS file_path,
+                  s.signature AS signature, e.line AS line
+           FROM edges e JOIN symbols s ON s.symbol_id=e.source_id
+           WHERE e.target_id=? AND e.kind='READS'
+           ORDER BY s.file_path, e.line, s.symbol_id""",
+        (field_sid,),
+    )
+    if not readers:
+        return []
+    lines = [f"{file_path}:{start_line}-{end_line}", signature]
+    lines.extend(
+        f"  <- {r['symbol_id']} ({r['file_path']}:{r['line']}) :: {r['signature']}"
+        for r in readers
+    )
+    return lines
+
+
+def _field_reader_entries(store, chosen) -> list[dict]:
+    """Field reads grouped per field: reader symbol id, file:line, and signature."""
+    entries: list[dict] = []
+    for field_sid, file_path, start_line, end_line, signature in _chosen_field_rows(store, chosen):
+        lines = _field_reader_lines(store, field_sid, (file_path, start_line, end_line, signature))
+        if not lines:
+            continue
+        entries.append({"symbol": field_sid, "text": "\n".join(lines)})
+    return entries
+
+
+def _without_empty(**sections) -> dict:
+    return {name: items for name, items in sections.items() if items}
+
+
 def _ordered_sections(
     types_and_schemas: list,
     upstream_callers: list,
     target_implementations: list,
     downstream_dependencies: list,
     implementors: list,
+    field_readers: list,
 ) -> dict:
-    if not implementors:
-        return {
-            "types_and_schemas": types_and_schemas,
-            "upstream_callers": upstream_callers,
-            "target_implementations": target_implementations,
-            "downstream_dependencies": downstream_dependencies,
-        }
-    return {
+    ordered = {
         "types_and_schemas": types_and_schemas,
         "upstream_callers": upstream_callers,
         "target_implementations": target_implementations,
-        "implementors": implementors,
-        "downstream_dependencies": downstream_dependencies,
     }
+    ordered.update(_without_empty(implementors=implementors, field_readers=field_readers))
+    ordered["downstream_dependencies"] = downstream_dependencies
+    return ordered
 
 
 def _verified_overflow_budget(
@@ -2381,6 +2440,7 @@ def _slice_context_in_snapshot(
         sections["target_implementations"],
         sections["downstream_dependencies"],
         _implementor_entries(store, chosen),
+        _field_reader_entries(store, chosen),
     )
 
     def _is_enclosed_by_chosen(cand_row) -> bool:
