@@ -63,7 +63,8 @@ class FileAnalysis:
 # The import system, not attribute lookup on `pkg`, finds the part before it.
 MODULE_END = "|"
 TS_JS_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
-SUPPORTED_EXTENSIONS = (".py", ".java", *TS_JS_EXTENSIONS)
+SUPPORTED_EXTENSIONS = (".py", ".java", *TS_JS_EXTENSIONS, ".rs")
+RUST_EXTENSIONS = (".rs",)
 _EXCLUDED_SUFFIXES = (".d.ts", ".min.js", ".bundle.js")
 _TS_JS_TEST_SUFFIXES = tuple(
     f"{tag}{ext}" for tag in (".test", ".spec") for ext in TS_JS_EXTENSIONS
@@ -93,7 +94,9 @@ def is_test_path(path: str) -> bool:
             any(part in {"test", "tests", "__tests__", "spec", "specs"} for part in parts[:-1])
             or name.endswith(_TS_JS_TEST_SUFFIXES)
         )
-    return False
+    return path.endswith(RUST_EXTENSIONS) and any(
+        part in {"tests", "benches"} for part in parts[:-1]
+    )
 
 
 def plain_target(target: str) -> str:
@@ -351,15 +354,14 @@ def detect_layout(paths) -> tuple[str, frozenset[str]]:
     return source_root, packages
 
 
-def extract_file(
+def _extract_compiled_file(
     path: str,
     source: bytes,
-    packages: frozenset[str] = frozenset(),
-    source_root: str = "",
-    path_aliases: dict[str, str] | None = None,
-) -> FileAnalysis:
-    """Extract one file; string constants naming a module in `packages` become IMPORTS."""
-    valid_path(path)
+    source_root: str,
+    path_aliases: dict[str, str] | None,
+    root: str = "",
+) -> FileAnalysis | None:
+    """Tree-sitter backed extractors; None means the file is Python."""
     if path.endswith(".java"):
         from .java_extractor import extract_java_file
 
@@ -368,6 +370,27 @@ def extract_file(
         from .ts_extractor import extract_typescript_file
 
         return extract_typescript_file(path, source, source_root, path_aliases)
+    if path.endswith(RUST_EXTENSIONS):
+        from .rust_extractor import extract_rust_file
+
+        return extract_rust_file(path, source, source_root, root)
+    return None
+
+
+def extract_file(
+    path: str,
+    source: bytes,
+    packages: frozenset[str] = frozenset(),
+    source_root: str = "",
+    path_aliases: dict[str, str] | None = None,
+    *,
+    root: str = "",
+) -> FileAnalysis:
+    """Extract one file; string constants naming a module in `packages` become IMPORTS."""
+    valid_path(path)
+    compiled = _extract_compiled_file(path, source, source_root, path_aliases, root)
+    if compiled is not None:
+        return compiled
     if b"\0" in source:
         raise CodeGraphParseError(f"binary source: {path}")
     try:

@@ -62,12 +62,21 @@ def _worker_init() -> None:
         pass
 
 
+def _extract_path(path, raw, packages, source_root, path_aliases, root):
+    args = (path, raw, packages, source_root)
+    if path_aliases is not None:
+        args = (*args, path_aliases)
+    if path.endswith(".rs"):
+        return extract_file(*args, root=root)
+    return extract_file(*args)
+
+
 def _extract_worker(task):
-    path, raw, packages, source_root, path_aliases = task
+    path, raw, packages, source_root, path_aliases, root = task
     try:
-        if path_aliases is not None:
-            return path, extract_file(path, raw, packages, source_root, path_aliases), None
-        return path, extract_file(path, raw, packages, source_root), None
+        return path, _extract_path(
+            path, raw, packages, source_root, path_aliases, root
+        ), None
     except CodeGraphParseError as exc:
         return path, None, str(exc)
 
@@ -129,16 +138,22 @@ def _lang_group(path: str) -> str:
         return "java"
     if path.endswith(TS_JS_EXTENSIONS):
         return "ts"
+    if path.endswith(".rs"):
+        return "rust"
     return ""
 
 
-def _raw_stem_module(path: str, source_root: str) -> str:
+def _raw_stem_module(path: str, source_root: str, root: str = "") -> str:
     if path.endswith(".py"):
         return module_name(path, source_root)
     if path.endswith(TS_JS_EXTENSIONS):
         from .ts_extractor import ts_module_name
 
         return ts_module_name(path, source_root)
+    if path.endswith(".rs"):
+        from .rust_extractor import rust_module_name
+
+        return rust_module_name(path, source_root, root)
     p = PurePosixPath(path).with_suffix("").as_posix()
     for pfx in ("src/main/java/", "src/test/java/", "src/", "app/", "java/"):
         if p.startswith(pfx):
@@ -683,6 +698,7 @@ class GraphStore:
             "treesitter_support.py",
             "java_extractor.py",
             "ts_extractor.py",
+            "rust_extractor.py",
             "store.py",
         ):
             source_path = Path(__file__).with_name(source_name)
@@ -695,6 +711,7 @@ class GraphStore:
             "tree-sitter-java",
             "tree-sitter-typescript",
             "tree-sitter-javascript",
+            "tree-sitter-rust",
             "tree-sitter-language-pack",
         ):
             try:
@@ -762,12 +779,15 @@ class GraphStore:
             if changed_set or deleted:
                 stem_groups: dict[str, set[str]] = defaultdict(set)
                 for p in (set(files) - set(skipped)) | set(old):
-                    stem_groups[_raw_stem_module(p, source_root)].add(p)
+                    stem_groups[
+                        _raw_stem_module(p, source_root, snapshot_root)
+                    ].add(p)
                 affected_stems = {
-                    _raw_stem_module(p, source_root) for p in (changed_set | deleted)
+                    _raw_stem_module(p, source_root, snapshot_root)
+                    for p in (changed_set | deleted)
                 }
                 for p, mod in old_modules.items():
-                    raw_m = _raw_stem_module(p, source_root)
+                    raw_m = _raw_stem_module(p, source_root, snapshot_root)
                     if mod != raw_m:
                         affected_stems.add(raw_m)
                         affected_stems.add(mod)
@@ -837,7 +857,16 @@ class GraphStore:
                         for path in batch_paths:
                             raw = get_raw(path)
                             raw_cache.pop(path, None)
-                            tasks.append((path, raw, packages, source_root, path_aliases))
+                            tasks.append(
+                                (
+                                    path,
+                                    raw,
+                                    packages,
+                                    source_root,
+                                    path_aliases,
+                                    snapshot_root,
+                                )
+                            )
                         for path, raw_analysis, err in pool.map(
                             _extract_worker, tasks, chunksize=16
                         ):
@@ -855,12 +884,13 @@ class GraphStore:
                     try:
                         raw = get_raw(path)
                         raw_cache.pop(path, None)
-                        raw_analysis = extract_file(
+                        raw_analysis = _extract_path(
                             path,
                             raw,
                             packages,
                             source_root,
-                            *( [path_aliases] if path_aliases else [] ),
+                            path_aliases,
+                            snapshot_root,
                         )
                     except CodeGraphParseError as exc:
                         if not skip_unparseable:
@@ -875,7 +905,7 @@ class GraphStore:
             for path in sorted(set(old) & set(skipped)):
                 self.db.execute("DELETE FROM files WHERE path=?", (path,))
             if changed or removed:
-                self._rebind(source_root=source_root)
+                self._rebind(source_root=source_root, root=snapshot_root)
             self.db.execute(
                 "INSERT INTO metadata(key,value) VALUES('engine_sha',?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -1009,7 +1039,7 @@ class GraphStore:
             detail = changed[0] if changed else "Python file set"
             raise StaleSnapshotError(f"snapshot is stale: Python source differs at {detail}; run codegraph-slicer sync ROOT --db DB")
 
-    def _rebind(self, source_root: str = ""):
+    def _rebind(self, source_root: str = "", root: str = ""):
         symbols = {
             row["symbol_id"]: row["kind"]
             for row in self.db.execute("SELECT symbol_id,kind FROM symbols")
@@ -1020,7 +1050,7 @@ class GraphStore:
         ts_modules = {row["module"] for row in file_rows if file_lang.get(row["path"]) == "ts"}
         lang_mod_map: dict[tuple[str, str], str] = {}
         for row in file_rows:
-            raw_mod = _raw_stem_module(row["path"], source_root)
+            raw_mod = _raw_stem_module(row["path"], source_root, root)
             if row["module"] != raw_mod:
                 lang_mod_map[(_lang_group(row["path"]), raw_mod)] = row["module"]
 
