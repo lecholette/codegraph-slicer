@@ -129,7 +129,86 @@ _RUST_BUILTINS = {
     "Self",
 }
 _SMART_POINTERS = {"Box", "Rc", "Arc", "Cell", "RefCell", "Mutex", "RwLock"}
+_OPAQUE_WRAPPERS = {"Vec", "VecDeque", "Option", "Box", "Rc", "Arc"}
+_TYPE_ARGUMENT_PUNCTUATION = {"<", ">", ","}
+_REFERENCE_SKIP = {"&", "mutable_specifier", "lifetime"}
 _DEFERRED_PREFIX = "__fieldof__"
+
+
+def _first_child_not_in(node, skip: set[str]):
+    for child in node.children:
+        if child.type not in skip:
+            return child
+    return None
+
+
+def _first_type_argument(data: bytes, args) -> str | None:
+    if args is None:
+        return None
+    for arg in args.children:
+        if arg.type in _TYPE_ARGUMENT_PUNCTUATION:
+            continue
+        name = _core_type_name(data, arg)
+        if name:
+            return name
+    return None
+
+
+def _generic_core_name(data: bytes, node) -> str | None:
+    base = _core_type_name(data, node.child_by_field_name("type"))
+    if base in _SMART_POINTERS:
+        inner = _first_type_argument(data, child_of_type(node, "type_arguments"))
+        if inner:
+            return inner
+    return base
+
+
+def _core_type_name(data: bytes, node) -> str | None:
+    """Base type name, unwrapping references and common smart pointers."""
+    if node is None:
+        return None
+    kind = node.type
+    if kind in {"primitive_type", "type_identifier", "identifier"}:
+        return node_text(data, node)
+    if kind in {"scoped_type_identifier", "scoped_identifier"}:
+        return node_text(data, node).replace("::", ".")
+    if kind == "generic_type":
+        return _generic_core_name(data, node)
+    if kind == "reference_type":
+        return _core_type_name(data, _first_child_not_in(node, _REFERENCE_SKIP))
+    if kind in {"dynamic_type", "array_type", "slice_type"}:
+        return _core_type_name(
+            data, child_of_type(node, "type_identifier", "generic_type")
+        )
+    return None
+
+
+def _wrapped_element_name(data: bytes, node) -> str | None:
+    base = _core_type_name(data, node.child_by_field_name("type"))
+    if base not in _OPAQUE_WRAPPERS:
+        return None
+    args = child_of_type(node, "type_arguments")
+    if args is None:
+        return None
+    for arg in args.children:
+        if arg.type not in _TYPE_ARGUMENT_PUNCTUATION:
+            return _core_type_name(data, arg)
+    return None
+
+
+def _element_type_name(data: bytes, node) -> str | None:
+    """Element type of an array/slice/Vec/Option type annotation."""
+    if node is None:
+        return None
+    if node.type in {"reference_type", "readonly_type"}:
+        return _element_type_name(data, _first_child_not_in(node, _REFERENCE_SKIP))
+    if node.type in {"array_type", "slice_type"}:
+        return _core_type_name(
+            data, child_of_type(node, "type_identifier", "generic_type")
+        )
+    if node.type == "generic_type":
+        return _wrapped_element_name(data, node)
+    return None
 
 
 def _is_rust_decision(node) -> bool:
@@ -167,27 +246,29 @@ def _cargo_crate_name(crate_dir: Path) -> str | None:
     return None
 
 
+def _find_crate_dir(base: Path, limit: Path | None) -> Path | None:
+    current = base.parent
+    while True:
+        if (current / "Cargo.toml").is_file():
+            return current
+        if limit is not None and current == limit:
+            return None
+        if current == current.parent:
+            return None
+        current = current.parent
+
+
 def _crate_dir_for(path: str, root: str = "") -> tuple[Path | None, list[str]]:
     """Locate the nearest Cargo.toml above *path*; return (dir, crate-relative parts)."""
     pure = PurePosixPath(path)
     parts = list(pure.parts)
     if root:
         base = (Path(root) / Path(*parts)).resolve()
-        limit = Path(root).resolve()
+        limit: Path | None = Path(root).resolve()
     else:
         base = Path(path).resolve()
         limit = None
-    crate_dir: Path | None = None
-    current = base.parent
-    while True:
-        if (current / "Cargo.toml").is_file():
-            crate_dir = current
-            break
-        if limit is not None and current == limit:
-            break
-        if current == current.parent:
-            break
-        current = current.parent
+    crate_dir = _find_crate_dir(base, limit)
     if crate_dir is not None:
         try:
             rel = base.relative_to(crate_dir)
@@ -197,15 +278,23 @@ def _crate_dir_for(path: str, root: str = "") -> tuple[Path | None, list[str]]:
     return None, parts
 
 
+def _src_fallback(parts: list[str]) -> tuple[str, list[str]] | None:
+    for idx, part in enumerate(parts[:-1]):
+        if part != "src":
+            continue
+        if idx >= 2 and parts[0] == "crates":
+            return _normalize_crate_name(parts[1]), parts[idx:]
+        if idx == 1:
+            return _normalize_crate_name(parts[0]), parts[idx:]
+        return None
+    return None
+
+
 def _path_crate_fallback(parts: list[str], root: str) -> tuple[str, list[str]]:
     """Crate name and crate-relative parts when no Cargo.toml can be read."""
-    for idx, part in enumerate(parts[:-1]):
-        if part == "src":
-            if idx >= 2 and parts[0] == "crates":
-                return _normalize_crate_name(parts[1]), parts[idx:]
-            if idx == 1:
-                return _normalize_crate_name(parts[0]), parts[idx:]
-            break
+    from_src = _src_fallback(parts)
+    if from_src is not None:
+        return from_src
     if parts and parts[0] == "crates" and len(parts) >= 2:
         return _normalize_crate_name(parts[1]), parts[2:]
     if root:
@@ -213,85 +302,40 @@ def _path_crate_fallback(parts: list[str], root: str) -> tuple[str, list[str]]:
     return "", parts
 
 
-def rust_module_name(path: str, source_root: str = "", root: str = "") -> str:
-    """Dotted module path for a Rust file: crate name plus its module path."""
+def _crate_identity(path: str, root: str) -> tuple[str, list[str]]:
     parts = list(PurePosixPath(path).parts)
     crate_dir, crate_parts = _crate_dir_for(path, root)
     crate = _cargo_crate_name(crate_dir) if crate_dir is not None else None
-    if not crate:
-        crate, crate_parts = _path_crate_fallback(parts, root)
+    if crate:
+        return crate, crate_parts
+    return _path_crate_fallback(parts, root)
+
+
+def _module_leaf(rel: list[str]) -> str:
+    if not rel:
+        return ""
+    last = rel[-1]
+    return last[:-3] if last.endswith(".rs") else last
+
+
+def _module_parts(crate_parts: list[str]) -> list[str]:
     rel = list(crate_parts)
     if rel and rel[0] == "src":
         rel = rel[1:]
-    leaf = rel[-1][:-3] if rel and rel[-1].endswith(".rs") else (rel[-1] if rel else "")
+    leaf = _module_leaf(rel)
     if leaf in {"lib", "main"}:
-        mod_parts: list[str] = []
-    elif leaf == "mod":
-        mod_parts = rel[:-1]
-    else:
-        mod_parts = [*rel[:-1], leaf] if leaf else rel[:-1]
+        return []
+    if leaf == "mod":
+        return rel[:-1]
+    return [*rel[:-1], leaf] if leaf else rel[:-1]
+
+
+def rust_module_name(path: str, source_root: str = "", root: str = "") -> str:
+    """Dotted module path for a Rust file: crate name plus its module path."""
+    crate, crate_parts = _crate_identity(path, root)
+    mod_parts = _module_parts(crate_parts)
     pieces = [crate, *mod_parts] if crate else mod_parts
     return ".".join(p for p in pieces if p)
-
-
-def _core_type_name(data: bytes, node) -> str | None:
-    """Base type name, unwrapping references and common smart pointers."""
-    if node is None:
-        return None
-    kind = node.type
-    if kind in {"primitive_type", "type_identifier", "identifier"}:
-        return node_text(data, node)
-    if kind in {"scoped_type_identifier", "scoped_identifier"}:
-        return node_text(data, node).replace("::", ".")
-    if kind == "generic_type":
-        base = _core_type_name(data, node.child_by_field_name("type"))
-        if base in _SMART_POINTERS:
-            args = child_of_type(node, "type_arguments")
-            if args is not None:
-                for arg in args.children:
-                    if arg.type not in {"<", ">", ","}:
-                        inner = _core_type_name(data, arg)
-                        if inner:
-                            return inner
-        return base
-    if kind == "reference_type":
-        for child in node.children:
-            if child.type not in {"&", "mutable_specifier", "lifetime"}:
-                return _core_type_name(data, child)
-        return None
-    if kind == "dynamic_type":
-        return _core_type_name(
-            data, child_of_type(node, "type_identifier", "generic_type")
-        )
-    if kind in {"array_type", "slice_type"}:
-        return _core_type_name(
-            data, child_of_type(node, "type_identifier", "generic_type")
-        )
-    return None
-
-
-def _element_type_name(data: bytes, node) -> str | None:
-    """Element type of an array/slice/Vec/Option type annotation."""
-    if node is None:
-        return None
-    if node.type in {"reference_type", "readonly_type"}:
-        for child in node.children:
-            if child.type not in {"&", "mutable_specifier", "lifetime"}:
-                return _element_type_name(data, child)
-        return None
-    if node.type in {"array_type", "slice_type"}:
-        return _core_type_name(
-            data, child_of_type(node, "type_identifier", "generic_type")
-        )
-    if node.type == "generic_type":
-        base = _core_type_name(data, node.child_by_field_name("type"))
-        if base in {"Vec", "VecDeque", "Option", "Box", "Rc", "Arc"}:
-            args = child_of_type(node, "type_arguments")
-            if args is not None:
-                for arg in args.children:
-                    if arg.type not in {"<", ">", ","}:
-                        return _core_type_name(data, arg)
-    return None
 
 
 def _type_refs(data: bytes, node) -> list[str]:
@@ -362,13 +406,134 @@ def _param_identity(data: bytes, param):
 
 
 def _field_expression_parts(data: bytes, node):
-    value = node.child_by_field_name("value")
-    field = node.child_by_field_name("field")
+    # tree-sitter-rust always exposes both fields on `field_expression`.
+    return node.child_by_field_name("value"), node.child_by_field_name("field")
+
+
+def _scoped_constructor_name(data: bytes, fn) -> str | None:
+    if fn is None or fn.type != "scoped_identifier":
+        return None
+    parts = node_text(data, fn).split("::")
+    if len(parts) >= 2 and parts[0][:1].isupper():
+        return parts[0]
+    return None
+
+
+def _import_local_name(segments: list[str]) -> str:
+    if not segments:
+        return ""
+    if len(segments) > 1 and segments[-1] == "self":
+        return segments[-2]
+    return segments[-1]
+
+
+# -- expression receiver handlers -------------------------------------
+#
+# `_expr_owner` dispatch: one handler per tree-sitter expression kind. Each
+# returns (type key, field names, field types) for the receiver.
+
+
+def _owner_parenthesized(ext, expr, class_sid, local_types, bounds, depth):
+    inner = _first_child_not_in(expr, {"(", ")"})
+    return ext._expr_owner(inner, class_sid, local_types, bounds, depth + 1)
+
+
+def _owner_reference(ext, expr, class_sid, local_types, bounds, depth):
+    inner = _first_child_not_in(expr, {"&", "mut", "*"})
+    return ext._expr_owner(inner, class_sid, local_types, bounds, depth + 1)
+
+
+def _owner_try(ext, expr, class_sid, local_types, bounds, depth):
+    inner = _first_child_not_in(expr, {"?", "."})
+    return ext._expr_owner(inner, class_sid, local_types, bounds, depth + 1)
+
+
+def _owner_from_declared(ext, declared, class_sid, bounds):
+    if declared in bounds and bounds[declared]:
+        return bounds[declared][0], None, None
+    return ext._type_owner(ext._resolve_type_name(declared, [], class_sid))
+
+
+def _owner_identifier(ext, expr, class_sid, local_types, bounds, depth):
+    name = node_text(ext.data, expr)
+    if name in {"self", "Self"}:
+        return ext._type_owner(class_sid)
+    declared = local_types.get(name)
+    if declared:
+        return _owner_from_declared(ext, declared, class_sid, bounds)
+    if name[:1].isupper():
+        return ext._type_owner(ext._resolve_type_name(name, [], class_sid))
+    return None, None, None
+
+
+def _deferred_owner(key: str, fname: str):
+    if key.startswith(_DEFERRED_PREFIX):
+        return f"{key}~{fname}", None, None
+    return f"{_DEFERRED_PREFIX}{key}~{fname}", None, None
+
+
+def _owner_field(ext, expr, class_sid, local_types, bounds, depth):
+    value, field = _field_expression_parts(ext.data, expr)
     if value is None or field is None:
-        children = [c for c in node.children if c.type != "."]
-        if len(children) == 2:
-            value, field = children
-    return value, field
+        return None, None, None
+    fname = node_text(ext.data, field)
+    key, _, field_map = ext._expr_owner(
+        value, class_sid, local_types, bounds, depth + 1
+    )
+    if not key:
+        return None, None, None
+    if field_map is None:
+        return _deferred_owner(key, fname)
+    declared = field_map.get(fname)
+    if declared is None:
+        return None, None, None
+    return _owner_from_declared(ext, declared, class_sid, bounds)
+
+
+def _owner_struct(ext, expr, class_sid, local_types, bounds, depth):
+    name_node = expr.child_by_field_name("name") or child_of_type(
+        expr, "type_identifier", "scoped_type_identifier"
+    )
+    return ext._type_owner(ext._type_target(name_node, [], class_sid))
+
+
+def _new_call_type(data: bytes, fn) -> str | None:
+    if fn is None or fn.type != "scoped_identifier":
+        return None
+    parts = node_text(data, fn).split("::")
+    if len(parts) >= 2 and parts[-1] == "new" and parts[0][:1].isupper():
+        return parts[0]
+    return None
+
+
+def _owner_call(ext, expr, class_sid, local_types, bounds, depth):
+    target = _new_call_type(ext.data, expr.child_by_field_name("function"))
+    if target is None:
+        return None, None, None
+    return ext._type_owner(ext._resolve_type_name(target, [], class_sid))
+
+
+def _owner_index(ext, expr, class_sid, local_types, bounds, depth):
+    value = _first_child_not_in(expr, {"[", "]"})
+    elem = ext._expr_element_type(value, class_sid, local_types, bounds)
+    if not elem:
+        return None, None, None
+    return ext._type_owner(ext._resolve_type_name(elem, [], class_sid))
+
+
+_EXPR_OWNER_HANDLERS = {
+    "parenthesized_expression": _owner_parenthesized,
+    "reference_expression": _owner_reference,
+    "unary_expression": _owner_reference,
+    "try_expression": _owner_try,
+    "await_expression": _owner_try,
+    "identifier": _owner_identifier,
+    "self": _owner_identifier,
+    "field_expression": _owner_field,
+    "struct_expression": _owner_struct,
+    "call_expression": _owner_call,
+    "index_expression": _owner_index,
+}
 
 
 class _RustExtractor:
@@ -425,7 +590,8 @@ class _RustExtractor:
             self.edges.append(Edge(f"{self.crate_name}.{name}", sid, "ALIAS", 0))
 
     # -- type collection ------------------------------------------------
-    def _collect_types(self, nodes, scope: list[str]):
+    def _each_live_item(self, nodes, visit):
+        """Visit items, skipping any whose `#[cfg(test)]` marker is pending."""
         pending_test = False
         for node in nodes:
             if node.type == "attribute_item":
@@ -436,27 +602,55 @@ class _RustExtractor:
             pending_test = False
             if marked:
                 continue
-            if node.type in _TYPE_ITEMS and node.type != "union_item":
-                ident = node.child_by_field_name("name") or child_of_type(
-                    node, "type_identifier"
+            visit(node)
+
+    def _collect_types(self, nodes, scope: list[str]):
+        self._each_live_item(
+            nodes, lambda node: self._collect_type_item(node, scope)
+        )
+
+    def _collect_type_item(self, node, scope: list[str]):
+        if node.type in _TYPE_ITEMS and node.type != "union_item":
+            self._collect_type_name(node, scope)
+        elif node.type == "mod_item":
+            ident = child_of_type(node, "identifier")
+            body = child_of_type(node, "declaration_list")
+            if ident is not None and body is not None:
+                self._collect_types(
+                    body.children, [*scope, node_text(self.data, ident)]
                 )
-                if ident is None:
-                    continue
-                name = node_text(self.data, ident)
-                sid = self._sid(scope, name)
-                qual = ".".join([*scope, name])
-                self.local_types_defined[qual] = sid
-                if not scope:
-                    self.local_types_defined[name] = sid
-                if node.type == "struct_item":
-                    self._collect_struct_fields(node, sid)
-            elif node.type == "mod_item":
-                ident = child_of_type(node, "identifier")
-                body = child_of_type(node, "declaration_list")
-                if ident is not None and body is not None:
-                    self._collect_types(
-                        body.children, [*scope, node_text(self.data, ident)]
-                    )
+
+    def _collect_type_name(self, node, scope: list[str]):
+        ident = node.child_by_field_name("name") or child_of_type(
+            node, "type_identifier"
+        )
+        if ident is None:
+            return
+        name = node_text(self.data, ident)
+        sid = self._sid(scope, name)
+        self.local_types_defined[".".join([*scope, name])] = sid
+        if not scope:
+            self.local_types_defined[name] = sid
+        if node.type == "struct_item":
+            self._collect_struct_fields(node, sid)
+
+    def _add_struct_field(self, decl, types, names, elems):
+        if decl.type != "field_declaration":
+            return
+        fident = decl.child_by_field_name("name") or child_of_type(
+            decl, "field_identifier"
+        )
+        type_node = decl.child_by_field_name("type")
+        if fident is None or type_node is None:
+            return
+        fname = node_text(self.data, fident)
+        core = _core_type_name(self.data, type_node)
+        if core:
+            types[fname] = core
+            names.add(fname)
+            elem = _element_type_name(self.data, type_node)
+            if elem:
+                elems[fname] = elem
 
     def _collect_struct_fields(self, node, sid: str):
         body = child_of_type(node, "field_declaration_list")
@@ -465,22 +659,7 @@ class _RustExtractor:
         elems: dict[str, str] = {}
         if body is not None:
             for decl in body.children:
-                if decl.type != "field_declaration":
-                    continue
-                fident = decl.child_by_field_name("name") or child_of_type(
-                    decl, "field_identifier"
-                )
-                type_node = decl.child_by_field_name("type")
-                if fident is None or type_node is None:
-                    continue
-                fname = node_text(self.data, fident)
-                core = _core_type_name(self.data, type_node)
-                if core:
-                    types[fname] = core
-                    names.add(fname)
-                    elem = _element_type_name(self.data, type_node)
-                    if elem:
-                        elems[fname] = elem
+                self._add_struct_field(decl, types, names, elems)
         self.field_types_by_sid[sid] = types
         self.field_names_by_sid[sid] = names
         self.field_elem_types_by_sid[sid] = elems
@@ -511,44 +690,63 @@ class _RustExtractor:
             params = child_of_type(node, "type_parameters")
         if params is not None:
             for param in params.children:
-                if param.type != "type_parameter":
-                    continue
-                ident = param.child_by_field_name("name") or child_of_type(
-                    param, "type_identifier", "identifier"
-                )
-                if ident is None:
-                    continue
-                pname = node_text(self.data, ident)
-                bounds: list[str] = []
-                for ref in _type_refs(
-                    self.data, child_of_type(param, "trait_bounds")
-                ):
-                    target = self._resolve_type_name(ref, scope, class_sid)
-                    if target:
-                        bounds.append(target)
-                if bounds:
-                    out[pname] = bounds
+                self._add_param_bounds(param, scope, class_sid, out)
         where = child_of_type(node, "where_clause")
         if where is not None:
             for pred in where.children:
-                if pred.type != "where_predicate":
-                    continue
-                left = pred.child_by_field_name("left")
-                if left is None:
-                    left = child_of_type(pred, "type_identifier")
-                if left is None:
-                    continue
-                pname = _core_type_name(self.data, left)
-                bounds = []
-                for ref in _type_refs(
-                    self.data, child_of_type(pred, "trait_bounds")
-                ):
-                    target = self._resolve_type_name(ref, scope, class_sid)
-                    if target:
-                        bounds.append(target)
-                if pname and bounds:
-                    out.setdefault(pname, []).extend(bounds)
+                self._add_where_bounds(pred, scope, class_sid, out)
         return out
+
+    def _resolve_bounds(
+        self, bounds_node, scope: list[str], class_sid: str | None
+    ) -> list[str]:
+        out: list[str] = []
+        for ref in _type_refs(self.data, bounds_node):
+            target = self._resolve_type_name(ref, scope, class_sid)
+            if target:
+                out.append(target)
+        return out
+
+    def _add_param_bounds(
+        self,
+        param,
+        scope: list[str],
+        class_sid: str | None,
+        out: dict[str, list[str]],
+    ):
+        if param.type != "type_parameter":
+            return
+        ident = param.child_by_field_name("name") or child_of_type(
+            param, "type_identifier", "identifier"
+        )
+        if ident is None:
+            return
+        bounds = self._resolve_bounds(
+            child_of_type(param, "trait_bounds"), scope, class_sid
+        )
+        if bounds:
+            out[node_text(self.data, ident)] = bounds
+
+    def _add_where_bounds(
+        self,
+        pred,
+        scope: list[str],
+        class_sid: str | None,
+        out: dict[str, list[str]],
+    ):
+        if pred.type != "where_predicate":
+            return
+        left = pred.child_by_field_name("left")
+        if left is None:
+            left = child_of_type(pred, "type_identifier")
+        if left is None:
+            return
+        pname = _core_type_name(self.data, left)
+        bounds = self._resolve_bounds(
+            child_of_type(pred, "trait_bounds"), scope, class_sid
+        )
+        if pname and bounds:
+            out.setdefault(pname, []).extend(bounds)
 
     # -- name resolution ------------------------------------------------
     def _resolve_use_segments(self, segments: list[str]) -> list[str] | None:
@@ -557,18 +755,27 @@ class _RustExtractor:
         head = segments[0]
         mod_parts = self.module.split(".")
         if head == "crate":
-            return [self.crate_name, *segments[1:]]
-        if head == "self":
-            return [*mod_parts, *segments[1:]]
-        if head == "super":
-            rest = list(segments)
-            base = list(mod_parts)
-            while rest and rest[0] == "super":
-                rest.pop(0)
-                if len(base) > 1:
-                    base.pop()
-            return [*base, *rest]
-        return segments
+            resolved = [self.crate_name, *segments[1:]]
+        elif head == "self":
+            resolved = [*mod_parts, *segments[1:]]
+        elif head == "super":
+            resolved = self._resolve_super_segments(segments, mod_parts)
+        else:
+            resolved = list(segments)
+        if len(resolved) > 1 and resolved[-1] == "self":
+            resolved = resolved[:-1]
+        return resolved
+
+    def _resolve_super_segments(
+        self, segments: list[str], mod_parts: list[str]
+    ) -> list[str]:
+        rest = list(segments)
+        base = list(mod_parts)
+        while rest and rest[0] == "super":
+            rest.pop(0)
+            if len(base) > 1:
+                base.pop()
+        return [*base, *rest]
 
     def _as_symbol_target(self, dotted: str) -> str:
         """`module.path.Type` owner path -> `module.path:Type` symbol id for impl methods."""
@@ -576,6 +783,29 @@ class _RustExtractor:
             return dotted
         head, _, tail = dotted.rpartition(".")
         return f"{head}:{tail}" if head else dotted
+
+    def _resolve_local_type(self, name: str, scope: list[str]) -> str | None:
+        if name in self.local_types_defined:
+            return self.local_types_defined[name]
+        if scope:
+            qual = ".".join([*scope, name])
+            if qual in self.local_types_defined:
+                return self.local_types_defined[qual]
+        return None
+
+    def _resolve_binding_name(self, name: str) -> str | None:
+        if name in self.bindings:
+            return self.bindings[name]
+        dot = name.find(".")
+        if dot > 0:
+            head, tail = name[:dot], name[dot + 1 :]
+            if head in self.bindings:
+                return f"{self.bindings[head]}.{tail}"
+        return None
+
+    def _resolve_path_name(self, name: str) -> str | None:
+        dotted = self._resolve_use_segments(name.split("::"))
+        return ".".join(dotted) if dotted else None
 
     def _resolve_type_name(
         self, name: str, scope: list[str], class_sid: str | None
@@ -587,24 +817,13 @@ class _RustExtractor:
         if name in _RUST_BUILTINS:
             return None
         if "::" in name:
-            dotted = self._resolve_use_segments(name.split("::"))
-            return ".".join(dotted) if dotted else None
+            return self._resolve_path_name(name)
         if ":" in name:
             return name
-        if name in self.local_types_defined:
-            return self.local_types_defined[name]
-        if scope:
-            qual = ".".join([*scope, name])
-            if qual in self.local_types_defined:
-                return self.local_types_defined[qual]
-        if name in self.bindings:
-            return self.bindings[name]
-        dot = name.find(".")
-        if dot > 0:
-            head, tail = name[:dot], name[dot + 1 :]
-            if head in self.bindings:
-                return f"{self.bindings[head]}.{tail}"
-        return f"{self.module}:{name}"
+        local = self._resolve_local_type(name, scope)
+        if local:
+            return local
+        return self._resolve_binding_name(name) or f"{self.module}:{name}"
 
     def _type_target(
         self, type_node, scope: list[str], class_sid: str | None
@@ -618,45 +837,60 @@ class _RustExtractor:
     def _flatten_use(self, node) -> list[tuple[list[str], str | None, bool]]:
         kind = node.type
         if kind == "identifier":
-            return [([node_text(self.data, node)], None, False)]
+            return [(self._text_parts(node), None, False)]
         if kind == "scoped_identifier":
-            return [(node_text(self.data, node).split("::"), None, False)]
+            return [(self._text_parts(node), None, False)]
         if kind == "scoped_use_list":
-            base_node = node.child_by_field_name("path") or node.children[0]
-            base = node_text(self.data, base_node).split("::")
-            lst = child_of_type(node, "use_list")
-            if lst is None:
-                return []
-            out: list[tuple[list[str], str | None, bool]] = []
-            for entry in self._flatten_use(lst):
-                out.append(([*base, *entry[0]], entry[1], entry[2]))
-            return out
+            return self._flatten_scoped_use_list(node)
         if kind == "use_list":
-            out = []
-            for child in node.children:
-                if child.type in {"{", "}", ","}:
-                    continue
-                out.extend(self._flatten_use(child))
-            return out
+            return self._flatten_use_list(node)
         if kind == "use_as_clause":
-            children = [c for c in node.children if c.type != "as"]
-            if len(children) < 2:
-                return []
-            return [
-                (
-                    node_text(self.data, children[0]).split("::"),
-                    node_text(self.data, children[-1]),
-                    False,
-                )
-            ]
+            return self._flatten_use_as(node)
         if kind == "use_wildcard":
-            children = [c for c in node.children if c.type not in {"::", "*"}]
-            if not children:
-                return []
-            return [
-                (node_text(self.data, children[0]).split("::"), None, True)
-            ]
+            return self._flatten_use_wildcard(node)
         return []
+
+    def _text_parts(self, node) -> list[str]:
+        return node_text(self.data, node).split("::")
+
+    def _flatten_scoped_use_list(
+        self, node
+    ) -> list[tuple[list[str], str | None, bool]]:
+        base_node = node.child_by_field_name("path") or node.children[0]
+        base = self._text_parts(base_node)
+        lst = child_of_type(node, "use_list")
+        if lst is None:
+            return []
+        return [
+            ([*base, *segments], alias, wildcard)
+            for segments, alias, wildcard in self._flatten_use(lst)
+        ]
+
+    def _flatten_use_list(self, node) -> list[tuple[list[str], str | None, bool]]:
+        out: list[tuple[list[str], str | None, bool]] = []
+        for child in node.children:
+            if child.type in {"{", "}", ","}:
+                continue
+            out.extend(self._flatten_use(child))
+        return out
+
+    def _flatten_use_as(self, node) -> list[tuple[list[str], str | None, bool]]:
+        children = [c for c in node.children if c.type != "as"]
+        if len(children) < 2:
+            return []
+        return [
+            (
+                self._text_parts(children[0]),
+                node_text(self.data, children[-1]),
+                False,
+            )
+        ]
+
+    def _flatten_use_wildcard(self, node) -> list[tuple[list[str], str | None, bool]]:
+        children = [c for c in node.children if c.type not in {"::", "*"}]
+        if not children:
+            return []
+        return [(self._text_parts(children[0]), None, True)]
 
     def _handle_use(self, node):
         line = start_line(node)
@@ -669,18 +903,21 @@ class _RustExtractor:
         if arg is None:
             return
         for segments, alias, wildcard in self._flatten_use(arg):
-            resolved = self._resolve_use_segments(segments)
-            if not resolved:
-                continue
-            target = ".".join(resolved)
-            self._emit(f"{self.module}:", target, "IMPORTS", line)
-            if wildcard:
-                continue
-            local = alias or (segments[-1] if segments else "")
-            if not local:
-                continue
-            self.bindings[local] = target
-            self.edges.append(Edge(f"{self.module}.{local}", target, "ALIAS", 0))
+            self._emit_import(segments, alias, wildcard, line)
+
+    def _emit_import(self, segments, alias, wildcard, line: int):
+        resolved = self._resolve_use_segments(segments)
+        if not resolved:
+            return
+        target = ".".join(resolved)
+        self._emit(f"{self.module}:", target, "IMPORTS", line)
+        if wildcard:
+            return
+        local = alias or _import_local_name(segments)
+        if not local:
+            return
+        self.bindings[local] = target
+        self.edges.append(Edge(f"{self.module}.{local}", target, "ALIAS", 0))
 
     # -- type uses ------------------------------------------------------
     def _emit_type_uses(
@@ -858,17 +1095,24 @@ class _RustExtractor:
         )
         self._scan(body_node, msid, type_target, local_types, fn_bounds)
 
-    def _emit_impl(self, node, scope: list[str]):
+    def _impl_owner(self, node, scope: list[str]):
+        """(owner symbol id, impl generic params), or None when the impl is skipped."""
         type_node = node.child_by_field_name("type")
         if type_node is None:
-            return
+            return None
         generic_params = self._type_param_names(node)
         if _core_type_name(self.data, type_node) in generic_params:
-            return
+            return None
         type_target = self._type_target(type_node, scope, None)
         if not type_target or self._is_foreign_type(type_target):
+            return None
+        return self._as_symbol_target(type_target), generic_params
+
+    def _emit_impl(self, node, scope: list[str]):
+        owner = self._impl_owner(node, scope)
+        if owner is None:
             return
-        owner_sid = self._as_symbol_target(type_target)
+        owner_sid, generic_params = owner
         self._emit_impl_trait_edge(
             node.child_by_field_name("trait"), owner_sid, scope
         )
@@ -954,6 +1198,16 @@ class _RustExtractor:
             )
 
     # -- expressions ----------------------------------------------------
+    def _callee_field_ids(self, root_expr) -> set[int]:
+        ids: set[int] = set()
+        for desc in scoped_descendants(root_expr, _ITEM_SKIP):
+            if desc.type != "call_expression":
+                continue
+            fn = desc.child_by_field_name("function")
+            if fn is not None and fn.type == "field_expression":
+                ids.add(fn.id)
+        return ids
+
     def _scan(
         self,
         root_expr,
@@ -965,33 +1219,51 @@ class _RustExtractor:
     ):
         scope = scope or []
         write_ids = self._write_ids(root_expr)
-        callee_field_ids: set[int] = set()
+        callee_field_ids = self._callee_field_ids(root_expr)
         for desc in scoped_descendants(root_expr, _ITEM_SKIP):
-            if desc.type == "call_expression":
-                fn = desc.child_by_field_name("function")
-                if fn is not None and fn.type == "field_expression":
-                    callee_field_ids.add(fn.id)
-        for desc in scoped_descendants(root_expr, _ITEM_SKIP):
-            kind = desc.type
-            if kind == "let_declaration":
-                self._bind_let(
-                    desc, owner_sid, class_sid, local_types, bounds, scope
-                )
-            elif kind == "call_expression":
-                self._handle_call(
-                    desc, owner_sid, class_sid, local_types, bounds, scope
-                )
-            elif kind == "struct_expression":
-                name_node = desc.child_by_field_name("name") or child_of_type(
-                    desc, "type_identifier", "scoped_type_identifier"
-                )
-                target = self._type_target(name_node, scope, class_sid)
-                self._emit(owner_sid, target, "CALLS", start_line(desc))
-            elif kind == "field_expression":
-                if desc.id in callee_field_ids or desc.id in write_ids:
-                    continue
-                target = self._read_target(desc, class_sid, local_types, bounds)
-                self._emit(owner_sid, target, "READS", start_line(desc))
+            self._scan_node(
+                desc,
+                owner_sid,
+                class_sid,
+                local_types,
+                bounds,
+                scope,
+                write_ids,
+                callee_field_ids,
+            )
+
+    def _scan_node(
+        self,
+        desc,
+        owner_sid,
+        class_sid,
+        local_types,
+        bounds,
+        scope,
+        write_ids,
+        callee_field_ids,
+    ):
+        kind = desc.type
+        if kind == "let_declaration":
+            self._bind_let(desc, owner_sid, class_sid, local_types, bounds, scope)
+        elif kind == "call_expression":
+            self._handle_call(
+                desc, owner_sid, class_sid, local_types, bounds, scope
+            )
+        elif kind == "struct_expression":
+            self._emit_struct_literal(desc, owner_sid, class_sid, scope)
+        elif kind == "field_expression":
+            if desc.id in callee_field_ids or desc.id in write_ids:
+                return
+            target = self._read_target(desc, class_sid, local_types, bounds)
+            self._emit(owner_sid, target, "READS", start_line(desc))
+
+    def _emit_struct_literal(self, desc, owner_sid, class_sid, scope):
+        name_node = desc.child_by_field_name("name") or child_of_type(
+            desc, "type_identifier", "scoped_type_identifier"
+        )
+        target = self._type_target(name_node, scope, class_sid)
+        self._emit(owner_sid, target, "CALLS", start_line(desc))
 
     def _write_ids(self, root_expr) -> set[int]:
         ids: set[int] = set()
@@ -1028,26 +1300,23 @@ class _RustExtractor:
         if inferred:
             local_types[name] = inferred
 
+    def _struct_literal_name(self, value) -> str | None:
+        name_node = value.child_by_field_name("name") or child_of_type(
+            value, "type_identifier", "scoped_type_identifier"
+        )
+        return _core_type_name(self.data, name_node)
+
     def _infer_value_type(self, value):
         if value is None:
             return None
         if value.type == "struct_expression":
-            name_node = value.child_by_field_name("name") or child_of_type(
-                value, "type_identifier", "scoped_type_identifier"
-            )
-            return _core_type_name(self.data, name_node)
+            return self._struct_literal_name(value)
         if value.type == "call_expression":
-            fn = value.child_by_field_name("function")
-            if fn is not None and fn.type == "scoped_identifier":
-                parts = node_text(self.data, fn).split("::")
-                if len(parts) >= 2 and parts[0][:1].isupper():
-                    return parts[0]
-            return None
-        if value.type in {"reference_expression", "unary_expression"}:
-            inner = next(
-                (c for c in value.children if c.type not in {"&", "mut", "*"}),
-                None,
+            return _scoped_constructor_name(
+                self.data, value.child_by_field_name("function")
             )
+        if value.type in {"reference_expression", "unary_expression"}:
+            inner = _first_child_not_in(value, {"&", "mut", "*"})
             return self._infer_value_type(inner)
         return None
 
@@ -1065,49 +1334,86 @@ class _RustExtractor:
             return
         line = start_line(node)
         if fn.type == "field_expression":
-            value, field = _field_expression_parts(self.data, fn)
-            if value is None or field is None:
-                return
-            mname = node_text(self.data, field)
-            key, _, _ = self._expr_owner(
-                value, class_sid, local_types, bounds
+            self._handle_method_call(
+                fn, owner_sid, class_sid, local_types, bounds, line
             )
-            if key:
-                self._emit(owner_sid, f"{key}.{mname}", "CALLS", line)
+        elif fn.type == "scoped_identifier":
+            self._handle_path_call(
+                fn, owner_sid, class_sid, local_types, bounds, scope, line
+            )
+        elif fn.type == "identifier":
+            self._handle_plain_call(fn, owner_sid, scope, line)
+
+    def _handle_method_call(
+        self, fn, owner_sid, class_sid, local_types, bounds, line: int
+    ):
+        value, field = _field_expression_parts(self.data, fn)
+        if value is None or field is None:
             return
-        if fn.type == "scoped_identifier":
-            parts = node_text(self.data, fn).split("::")
-            if len(parts) < 2:
-                return
-            head, mname = parts[0], parts[-1]
-            target_owner: str | None = None
-            if head == "Self":
-                target_owner = class_sid
-            elif head in local_types:
-                target_owner = self._resolve_type_name(
-                    local_types[head], scope, class_sid
-                )
-            elif head in self.bindings:
-                target_owner = self.bindings[head]
-            elif head in bounds:
-                target_owner = bounds[head][0] if bounds[head] else None
-            elif head[:1].isupper():
-                target_owner = self._resolve_type_name(head, scope, class_sid)
-            if target_owner:
-                self._emit(owner_sid, f"{target_owner}.{mname}", "CALLS", line)
-                if mname == "new":
-                    self._emit(owner_sid, target_owner, "CALLS", line)
-            else:
-                resolved = self._resolve_use_segments(parts)
-                if resolved:
-                    self._emit(owner_sid, ".".join(resolved), "CALLS", line)
+        mname = node_text(self.data, field)
+        key, _, _ = self._expr_owner(value, class_sid, local_types, bounds)
+        if key:
+            self._emit(owner_sid, f"{key}.{mname}", "CALLS", line)
+
+    def _scoped_call_owner(
+        self,
+        head: str,
+        class_sid: str | None,
+        local_types: dict[str, str],
+        bounds: dict[str, list[str]],
+        scope: list[str],
+    ) -> str | None:
+        if head == "Self":
+            return class_sid
+        if head in local_types:
+            return self._resolve_type_name(local_types[head], scope, class_sid)
+        if head in self.bindings:
+            return self.bindings[head]
+        if head in bounds:
+            return bounds[head][0] if bounds[head] else None
+        if head[:1].isupper():
+            return self._resolve_type_name(head, scope, class_sid)
+        return None
+
+    def _handle_path_call(
+        self,
+        fn,
+        owner_sid: str,
+        class_sid: str | None,
+        local_types: dict[str, str],
+        bounds: dict[str, list[str]],
+        scope: list[str],
+        line: int,
+    ):
+        parts = node_text(self.data, fn).split("::")
+        if len(parts) < 2:
             return
-        if fn.type == "identifier":
-            name = node_text(self.data, fn)
-            if name in self.bindings:
-                self._emit(owner_sid, self.bindings[name], "CALLS", line)
-            else:
-                self._emit(owner_sid, self._sid(scope, name), "CALLS", line)
+        mname = parts[-1]
+        target_owner = self._scoped_call_owner(
+            parts[0], class_sid, local_types, bounds, scope
+        )
+        if target_owner:
+            self._emit(owner_sid, f"{target_owner}.{mname}", "CALLS", line)
+            if mname == "new":
+                self._emit(owner_sid, target_owner, "CALLS", line)
+            return
+        resolved = self._resolve_use_segments(parts)
+        if resolved:
+            self._emit(owner_sid, ".".join(resolved), "CALLS", line)
+
+    def _handle_plain_call(self, fn, owner_sid: str, scope: list[str], line: int):
+        name = node_text(self.data, fn)
+        if name in self.bindings:
+            self._emit(owner_sid, self.bindings[name], "CALLS", line)
+        else:
+            self._emit(owner_sid, self._sid(scope, name), "CALLS", line)
+
+    def _type_owner(self, target: str | None):
+        return (
+            target,
+            self.field_names_by_sid.get(target or "", set()),
+            self.field_types_by_sid.get(target or ""),
+        )
 
     def _expr_owner(
         self,
@@ -1120,151 +1426,33 @@ class _RustExtractor:
         """(type key, field names, field types) for an expression receiver."""
         if expr is None or depth > 32:
             return None, None, None
-        kind = expr.type
-        if kind == "parenthesized_expression":
-            inner = next(
-                (c for c in expr.children if c.type not in {"(", ")"}), None
-            )
-            return self._expr_owner(
-                inner, class_sid, local_types, bounds, depth + 1
-            )
-        if kind in {"reference_expression", "unary_expression"}:
-            inner = next(
-                (c for c in expr.children if c.type not in {"&", "mut", "*"}),
-                None,
-            )
-            return self._expr_owner(
-                inner, class_sid, local_types, bounds, depth + 1
-            )
-        if kind in {"try_expression", "await_expression"}:
-            inner = next(
-                (c for c in expr.children if c.type not in {"?", "."}), None
-            )
-            return self._expr_owner(
-                inner, class_sid, local_types, bounds, depth + 1
-            )
-        if kind in {"identifier", "self"}:
-            name = node_text(self.data, expr)
-            if name in {"self", "Self"}:
-                return (
-                    class_sid,
-                    self.field_names_by_sid.get(class_sid or "", set()),
-                    self.field_types_by_sid.get(class_sid or ""),
-                )
-            declared = local_types.get(name)
-            if declared:
-                if declared in bounds and bounds[declared]:
-                    return bounds[declared][0], None, None
-                target = self._resolve_type_name(declared, [], class_sid)
-                return (
-                    target,
-                    self.field_names_by_sid.get(target or "", set()),
-                    self.field_types_by_sid.get(target or ""),
-                )
-            if name[:1].isupper():
-                target = self._resolve_type_name(name, [], class_sid)
-                return (
-                    target,
-                    self.field_names_by_sid.get(target or "", set()),
-                    self.field_types_by_sid.get(target or ""),
-                )
+        handler = _EXPR_OWNER_HANDLERS.get(expr.type)
+        if handler is None:
             return None, None, None
-        if kind == "field_expression":
-            value, field = _field_expression_parts(self.data, expr)
-            if value is None or field is None:
-                return None, None, None
-            fname = node_text(self.data, field)
-            key, _, field_map = self._expr_owner(
-                value, class_sid, local_types, bounds, depth + 1
-            )
-            if not key:
-                return None, None, None
-            if field_map is None:
-                if key.startswith(_DEFERRED_PREFIX):
-                    return f"{key}~{fname}", None, None
-                return f"{_DEFERRED_PREFIX}{key}~{fname}", None, None
-            declared = field_map.get(fname)
-            if declared is None:
-                return None, None, None
-            if declared in bounds and bounds[declared]:
-                return bounds[declared][0], None, None
-            target = self._resolve_type_name(declared, [], class_sid)
-            return (
-                target,
-                self.field_names_by_sid.get(target or "", set()),
-                self.field_types_by_sid.get(target or ""),
-            )
-        if kind == "struct_expression":
-            name_node = expr.child_by_field_name("name") or child_of_type(
-                expr, "type_identifier", "scoped_type_identifier"
-            )
-            target = self._type_target(name_node, [], class_sid)
-            return (
-                target,
-                self.field_names_by_sid.get(target or "", set()),
-                self.field_types_by_sid.get(target or ""),
-            )
-        if kind == "call_expression":
-            fn = expr.child_by_field_name("function")
-            if fn is not None and fn.type == "scoped_identifier":
-                parts = node_text(self.data, fn).split("::")
-                if (
-                    len(parts) >= 2
-                    and parts[-1] == "new"
-                    and parts[0][:1].isupper()
-                ):
-                    target = self._resolve_type_name(parts[0], [], class_sid)
-                    return (
-                        target,
-                        self.field_names_by_sid.get(target or "", set()),
-                        self.field_types_by_sid.get(target or ""),
-                    )
-            return None, None, None
-        if kind == "index_expression":
-            value = expr.child_by_field_name("value")
-            elem = self._expr_element_type(
-                value, class_sid, local_types, bounds
-            )
-            if not elem:
-                return None, None, None
-            target = self._resolve_type_name(elem, [], class_sid)
-            return (
-                target,
-                self.field_names_by_sid.get(target or "", set()),
-                self.field_types_by_sid.get(target or ""),
-            )
-        return None, None, None
+        return handler(self, expr, class_sid, local_types, bounds, depth)
+
+    def _field_element_type(self, expr, class_sid, local_types, bounds):
+        value, field = _field_expression_parts(self.data, expr)
+        if value is None or field is None:
+            return None
+        fname = node_text(self.data, field)
+        key, _, _ = self._expr_owner(value, class_sid, local_types, bounds)
+        if not key or key.startswith(_DEFERRED_PREFIX):
+            return None
+        return self.field_elem_types_by_sid.get(key, {}).get(fname)
 
     def _expr_element_type(self, expr, class_sid, local_types, bounds):
         if expr is None:
             return None
         if expr.type == "field_expression":
-            value, field = _field_expression_parts(self.data, expr)
-            if value is None or field is None:
-                return None
-            fname = node_text(self.data, field)
-            key, _, _ = self._expr_owner(
-                value, class_sid, local_types, bounds
-            )
-            if not key or key.startswith(_DEFERRED_PREFIX):
-                return None
-            return self.field_elem_types_by_sid.get(key, {}).get(fname)
+            return self._field_element_type(expr, class_sid, local_types, bounds)
         if expr.type in {
             "parenthesized_expression",
             "reference_expression",
             "unary_expression",
         }:
-            inner = next(
-                (
-                    c
-                    for c in expr.children
-                    if c.type not in {"(", ")", "&", "mut", "*"}
-                ),
-                None,
-            )
-            return self._expr_element_type(
-                inner, class_sid, local_types, bounds
-            )
+            inner = _first_child_not_in(expr, {"(", ")", "&", "mut", "*"})
+            return self._expr_element_type(inner, class_sid, local_types, bounds)
         return None
 
     def _read_target(
@@ -1293,32 +1481,30 @@ class _RustExtractor:
 
     # -- entry ----------------------------------------------------------
     def _emit_items(self, nodes, scope: list[str]):
-        pending_test = False
-        for node in nodes:
-            if node.type == "attribute_item":
-                if _attribute_marks_test(self.data, node):
-                    pending_test = True
-                continue
-            marked = pending_test
-            pending_test = False
-            if marked:
-                continue
-            kind = node.type
-            if kind == "use_declaration":
-                self._handle_use(node)
-            elif kind in _TYPE_ITEMS and kind != "union_item":
-                self._emit_type_item(node, scope)
-            elif kind == "impl_item":
-                self._emit_impl(node, scope)
-            elif kind == "function_item":
-                self._emit_function(node, scope)
-            elif kind == "mod_item":
-                ident = child_of_type(node, "identifier")
-                body = child_of_type(node, "declaration_list")
-                if ident is not None and body is not None:
-                    self._emit_items(
-                        body.children, [*scope, node_text(self.data, ident)]
-                    )
+        self._each_live_item(
+            nodes, lambda node: self._emit_item(node, scope)
+        )
+
+    def _emit_item(self, node, scope: list[str]):
+        kind = node.type
+        if kind == "use_declaration":
+            self._handle_use(node)
+        elif kind in _TYPE_ITEMS and kind != "union_item":
+            self._emit_type_item(node, scope)
+        elif kind == "impl_item":
+            self._emit_impl(node, scope)
+        elif kind == "function_item":
+            self._emit_function(node, scope)
+        elif kind == "mod_item":
+            self._emit_mod(node, scope)
+
+    def _emit_mod(self, node, scope: list[str]):
+        ident = child_of_type(node, "identifier")
+        body = child_of_type(node, "declaration_list")
+        if ident is not None and body is not None:
+            self._emit_items(
+                body.children, [*scope, node_text(self.data, ident)]
+            )
 
     def run(self) -> FileAnalysis:
         self._collect_types(self.root.children, [])
