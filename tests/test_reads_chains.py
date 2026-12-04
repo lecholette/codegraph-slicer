@@ -270,3 +270,12 @@ class Publisher:
     assert ("pkg.engine:run", when) in reads
     assert ("pkg.engine:chain", when) in reads
     assert ("pkg.engine:Publisher.publish", when) in reads
+
+
+def test_field_member_target_maps_dotted_cross_file_reference():
+    from codegraph_slicer.store import _field_member_target
+
+    symbols = {"com.x.model.Job:Job.when": "field", "com.x.model.Job:Job": "class"}
+    assert _field_member_target("com.x.model.Job.Job.when", symbols) == "com.x.model.Job:Job.when"
+    assert _field_member_target("com.x.model.Job.Job.missing", symbols) is None
+    assert _field_member_target("com.x.model.Job.Job", symbols) is None

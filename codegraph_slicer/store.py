@@ -350,6 +350,16 @@ def _constructor_call_edges(
     return []
 
 
+def _field_member_target(raw_target: str, symbols: dict[str, str]) -> str | None:
+    """Map a dotted cross-file field reference ('pkg.Cls.Cls.f') to its 'module:Qual.f' field symbol."""
+    parts = raw_target.split(".")
+    for i in range(len(parts) - 1, 0, -1):
+        cand = ".".join(parts[:i]) + ":" + ".".join(parts[i:])
+        if symbols.get(cand) == "field":
+            return cand
+    return None
+
+
 def _arity_ok(req: tuple[int, int | None], cand: tuple[int, int | None]) -> bool:
     r_min, _ = req
     c_min, c_max = cand
@@ -1161,6 +1171,8 @@ class GraphStore:
                 row["target_id"], file_lang.get(row["source_file"], "py")
             )
             target = resolve(raw_target)
+            if target is None and row["kind"] == "READS":
+                target = _field_member_target(raw_target, symbols)
             if target is None:
                 unresolved_rows.append((row, raw_target))
             else:
