@@ -38,6 +38,10 @@ def _bundled_wheel_parser(grammar: str):
             import tree_sitter_javascript
 
             return Parser(Language(tree_sitter_javascript.language()))
+        if grammar in {"c_sharp", "csharp"}:
+            import tree_sitter_c_sharp
+
+            return Parser(Language(tree_sitter_c_sharp.language()))
     except (ImportError, OSError, TypeError, ValueError, AttributeError, RuntimeError):
         return None
     return None
@@ -92,6 +96,12 @@ def _is_jsx_ampersand_error(node, data: bytes) -> bool:
     return False
 
 
+def _is_ts_import_type_error(node, data: bytes) -> bool:
+    # Only tolerate errors whose own span contains the import(...) type syntax,
+    # not errors that merely sit near an unrelated import( call.
+    return b"import(" in data[node.start_byte : node.end_byte]
+
+
 def _has_non_jsx_syntax_error(root, data: bytes, grammar: str = "tsx") -> bool:
     for node in descendants(root):
         if node.type == "ERROR" or node.is_missing:
@@ -99,6 +109,8 @@ def _has_non_jsx_syntax_error(root, data: bytes, grammar: str = "tsx") -> bool:
                 if _is_ts_tagged_template_false_positive(node, data):
                     continue
                 return True
+            if grammar in {"ts", "typescript", "tsx"} and _is_ts_import_type_error(node, data):
+                continue
             if grammar != "tsx" or not _is_jsx_ampersand_error(node, data):
                 return True
     return False

@@ -5,13 +5,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "codegraph-slicer"
 version = "0.3.15"
-description = "Static Python, Java, TypeScript/TSX, and JavaScript/JSX code graph: repo maps, symbol slices, local flow slices, task routing, and base-vs-head deltas"
+description = "Static Python, Java, C#, TypeScript/TSX, and JavaScript/JSX code graph: repo maps, symbol slices, local flow slices, task routing, and base-vs-head deltas"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
     "tree-sitter>=0.24",
     "tree-sitter-java>=0.23",
+    "tree-sitter-c-sharp>=0.23",
     "tree-sitter-typescript>=0.23",
     "tree-sitter-javascript>=0.23",
 ]

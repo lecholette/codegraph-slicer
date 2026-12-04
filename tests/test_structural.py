@@ -477,3 +477,30 @@ def test_rsi_mutations_m1_m2_m3_m4(tmp_path, capsys):
     assert batch_out["tokens"] <= 1000
     assert "lines condensed" in batch_out["sections"]["target_implementations"][0]["text"]
 
+
+
+def test_skip_unparseable_records_skipped_symlink_sources(tmp_path, capsys):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "b.py").write_text("def secret():\n    return 2\n")
+    root = tmp_path / "root"
+    write(root, {"pkg/a.py": "def real():\n    return 1\n"})
+    (root / "pkg" / "linked.py").symlink_to(outside / "b.py")
+    db = tmp_path / "graph.sqlite"
+    with GraphStore(db) as store:
+        res = store.sync_workspace(root, skip_unparseable=True)
+        assert res["skipped_unparseable"] == ["pkg/linked.py"]
+        assert (res["parsed_files"], res["cached_files"]) == (1, 0)
+        assert [r["path"] for r in store.rows("SELECT path FROM files")] == ["pkg/a.py"]
+        skipped = json.loads(
+            store.db.execute("SELECT value FROM metadata WHERE key='skipped_files'").fetchone()[0]
+        )
+        assert list(skipped) == ["pkg/linked.py"]
+        store.assert_fresh()
+    assert "skipping symlink source pkg/linked.py" in capsys.readouterr().err
+    # Replacing the symlink with a regular file must make the snapshot stale.
+    (root / "pkg" / "linked.py").unlink()
+    (root / "pkg" / "linked.py").write_text("def own():\n    return 3\n")
+    with GraphStore(db, readonly=True) as store:
+        with pytest.raises(CodeGraphError, match="stale"):
+            store.assert_fresh()

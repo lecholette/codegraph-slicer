@@ -39,6 +39,9 @@ _RAW_SOURCE_EXTS = tuple(ext.encode("ascii") for ext in SUPPORTED_EXTENSIONS)
 _RAW_EXCLUDED_EXTS = (b".d.ts", b".min.js", b".bundle.js", b".min.mjs", b".min.cjs")
 _BATCH_SIZE = 200
 _PARALLEL_THRESHOLD = 64
+# Identity recorded in skipped_files for a symlinked source excluded under
+# --skip-unparseable. The target is never read, so the identity is a fixed marker.
+_SKIPPED_SYMLINK_IDENTITY = "symlink:refused"
 
 
 def _default_jobs(jobs: int | None = None) -> int:
@@ -127,6 +130,8 @@ def _lang_group(path: str) -> str:
         return "py"
     if path.endswith(".java"):
         return "java"
+    if path.endswith(".cs"):
+        return "cs"
     if path.endswith(TS_JS_EXTENSIONS):
         return "ts"
     return ""
@@ -145,6 +150,19 @@ def _raw_stem_module(path: str, source_root: str) -> str:
             p = p[len(pfx) :]
             break
     return p.replace("/", ".")
+
+
+def _is_disambiguated_module(path: str, module: str, source_root: str) -> bool:
+    """True when ``module`` was renamed by ``_disambiguate_analysis``.
+
+    Java packages and C# namespaces give modules like ``Acme.Core.A`` that differ
+    from the path-derived stem but still end in the file stem. A disambiguation
+    rename always appends a ``_suffix``, so the module no longer ends in the stem.
+    """
+    if module == _raw_stem_module(path, source_root):
+        return False
+    stem = PurePosixPath(path).stem
+    return not (module == stem or module.endswith("." + stem))
 
 
 def _disambiguate_analysis(
@@ -497,6 +515,7 @@ class GraphStore:
             include_hidden = True
         scopes = _normalize_scopes(scope)
         files = {}
+        skipped_symlinks = {}
         for path in _iter_workspace_files(root, scopes, include_hidden=include_hidden):
             rel = path.relative_to(root)
             if _should_skip_rel_path(rel.parts, include_hidden):
@@ -506,6 +525,13 @@ class GraphStore:
                 for parent in path.parents
                 if parent != root and root in parent.parents
             ):
+                if skip_unparseable:
+                    name = valid_path(rel.as_posix())
+                    skipped_symlinks[name] = _SKIPPED_SYMLINK_IDENTITY
+                    sys.stderr.write(
+                        f"codegraph-slicer: warning: skipping symlink source {name}: symlink source refused\n"
+                    )
+                    continue
                 raise CodeGraphError(f"symlink source refused: {rel.as_posix()}")
             name = valid_path(rel.as_posix())
             data = path.read_bytes()
@@ -520,6 +546,7 @@ class GraphStore:
             include_hidden=include_hidden,
             skip_unparseable=skip_unparseable,
             scopes=scopes,
+            preskipped=skipped_symlinks,
         )
 
     def sync_git_tree(
@@ -608,6 +635,7 @@ class GraphStore:
         include_hidden=False,
         skip_unparseable=False,
         scopes=(),
+        preskipped=None,
     ):
         started = monotonic()
         base_digest = hashlib.sha256()
@@ -615,6 +643,7 @@ class GraphStore:
             "ast_extractor.py",
             "treesitter_support.py",
             "java_extractor.py",
+            "csharp_extractor.py",
             "ts_extractor.py",
             "store.py",
         ):
@@ -626,6 +655,7 @@ class GraphStore:
         for pkg_name in (
             "tree-sitter",
             "tree-sitter-java",
+            "tree-sitter-c-sharp",
             "tree-sitter-typescript",
             "tree-sitter-javascript",
             "tree-sitter-language-pack",
@@ -663,7 +693,8 @@ class GraphStore:
             old_rows = list(self.db.execute("SELECT path,blob_sha,module FROM files"))
             old = {row["path"]: row["blob_sha"] for row in old_rows}
             old_modules = {row["path"]: row["module"] for row in old_rows}
-            skipped = {}
+            # preskipped: sources excluded before loading (not in ``files``).
+            skipped = dict(preskipped or {})
             if skip_unparseable:
                 for path, (identity, _) in sorted(files.items()):
                     if path.endswith("__init__.py") and old.get(path) != identity:
@@ -700,8 +731,8 @@ class GraphStore:
                     _raw_stem_module(p, source_root) for p in (changed_set | deleted)
                 }
                 for p, mod in old_modules.items():
-                    raw_m = _raw_stem_module(p, source_root)
-                    if mod != raw_m:
+                    if _is_disambiguated_module(p, mod, source_root):
+                        raw_m = _raw_stem_module(p, source_root)
                         affected_stems.add(raw_m)
                         affected_stems.add(mod)
                 for stem in affected_stems:
@@ -821,6 +852,7 @@ class GraphStore:
                 ("source_root", source_root),
                 ("packages", ",".join(sorted(packages))),
                 ("include_hidden", "1" if include_hidden else "0"),
+                ("skip_unparseable", "1" if skip_unparseable else "0"),
                 ("tsconfig_sha", tsconfig_sha),
                 ("skipped_files", json.dumps(skipped, sort_keys=True)),
                 ("scopes", json.dumps(list(scopes))),
@@ -832,7 +864,7 @@ class GraphStore:
                 )
             res = {
                 "parsed_files": parsed_count,
-                "cached_files": len(files) - parsed_count - len(skipped),
+                "cached_files": len(files) - parsed_count - len(set(skipped) & set(files)),
                 "deleted_files": len(deleted),
                 "total_symbols": self.db.execute(
                     "SELECT count(*) FROM symbols"
@@ -854,7 +886,7 @@ class GraphStore:
         metadata = {
             row["key"]: row["value"]
             for row in self.db.execute(
-                "SELECT key,value FROM metadata WHERE key IN ('snapshot_root','snapshot_kind','snapshot_revision','include_hidden','tsconfig_sha','skipped_files','scopes')"
+                "SELECT key,value FROM metadata WHERE key IN ('snapshot_root','snapshot_kind','snapshot_revision','include_hidden','skip_unparseable','tsconfig_sha','skipped_files','scopes')"
             )
         }
         root_text = metadata.get("snapshot_root")
@@ -882,6 +914,9 @@ class GraphStore:
                     if _should_skip_rel_path(rel.parts, include_hidden):
                         continue
                     if path.is_symlink() or any(parent.is_symlink() for parent in path.parents if parent != root and root in parent.parents):
+                        if metadata.get("skip_unparseable") == "1":
+                            actual[valid_path(rel.as_posix())] = _SKIPPED_SYMLINK_IDENTITY
+                            continue
                         raise StaleSnapshotError(f"snapshot is stale: symlink source refused: {rel.as_posix()}")
                     name = valid_path(rel.as_posix())
                     actual[name] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
@@ -1040,6 +1075,18 @@ class GraphStore:
                     row["target_id"], file_lang.get(row["source_file"], "py")
                 )
             )
+        # C# `global using N;` imports N into every C# file, not just its own.
+        global_usings = [
+            _rewrite_lang_target(row["target_id"], "cs")
+            for row in self.db.execute(
+                "SELECT DISTINCT target_id FROM raw_edges WHERE kind='GLOBAL_USING' ORDER BY target_id"
+            )
+        ]
+        if global_usings:
+            for row in file_rows:
+                if file_lang.get(row["path"]) == "cs":
+                    own = wildcard_imports[row["module"]]
+                    own.extend(g for g in global_usings if g not in own)
         class_members: dict[str, list[tuple[str, str]]] = defaultdict(list)
         if wildcard_imports:
             for sym_id in symbols:
@@ -1130,6 +1177,8 @@ class GraphStore:
             "METHOD_ARITY",
             "ABC_METHOD",
             "DEFERRED_CALL",
+            "PARTIAL_TYPE",
+            "GLOBAL_USING",
         )
         self.db.execute("DELETE FROM edges")
         self.db.execute("DELETE FROM diagnostics")
@@ -1164,10 +1213,19 @@ class GraphStore:
         self._resolve_cross_file_calls(
             symbols, file_lang, _rewrite_lang_target, resolve, unresolved_rows
         )
+        def _defines_parent(module: str, qualname: str) -> str:
+            # A dotted qualname prefix need not be a symbol (a C# type in a second
+            # namespace of the file carries that namespace); the nearest enclosing
+            # symbol, else the module, defines it.
+            head = qualname.rpartition(".")[0]
+            while head and f"{module}:{head}" not in symbols:
+                head = head.rpartition(".")[0]
+            return f"{module}:{head}"
+
         defines_rows = [
             (
                 row["file_path"],
-                row["module"] + ":" + row["qualname"].rpartition(".")[0],
+                _defines_parent(row["module"], row["qualname"]),
                 row["symbol_id"],
                 "DEFINES",
                 0,
@@ -1290,15 +1348,37 @@ class GraphStore:
 
         mro_memo: dict[str, tuple[str, ...]] = {}
 
+        # C# partial types: each part is a file-specific class symbol; parts
+        # sharing a namespace-qualified name are one type for member lookup.
+        partial_groups: dict[str, list[str]] = defaultdict(list)
+        for r in self.db.execute(
+            "SELECT source_id,target_id FROM raw_edges WHERE kind='PARTIAL_TYPE' ORDER BY source_id"
+        ):
+            if r["source_id"] in symbols:
+                partial_groups[r["target_id"]].append(r["source_id"])
+        partial_siblings = {
+            sid: tuple(p for p in parts if p != sid)
+            for parts in partial_groups.values()
+            if len(parts) > 1
+            for sid in parts
+        }
+
         def mro_method(cls_sid: str, mname: str) -> str | None:
-            mro = mro_memo.get(cls_sid)
-            if mro is None:
-                mro = compute_c3_mro(cls_sid, class_bases)
-                mro_memo[cls_sid] = mro
-            return next(
-                (f"{b}.{mname}" for b in mro if f"{b}.{mname}" in symbols),
-                None,
-            )
+            group = (cls_sid, *partial_siblings.get(cls_sid, ()))
+            # Members of every part come before any base, as for one class.
+            for part in group:
+                if f"{part}.{mname}" in symbols:
+                    return f"{part}.{mname}"
+            for part in group:
+                mro = mro_memo.get(part)
+                if mro is None:
+                    mro = compute_c3_mro(part, class_bases)
+                    mro_memo[part] = mro
+                for b in mro[1:]:
+                    for q in (b, *partial_siblings.get(b, ())):
+                        if f"{q}.{mname}" in symbols:
+                            return f"{q}.{mname}"
+            return None
 
         edge_buf: list[tuple[str, str, str, str, int]] = []
         diag_buf: list[tuple[str, str, str, str, int, str]] = []
@@ -1338,6 +1418,33 @@ class GraphStore:
             self.db.executemany("INSERT INTO diagnostics VALUES(?,?,?,?,?,?)", diag_buf)
 
         self._fanout_subtype_calls(symbols, class_bases, mro_method)
+        self._fanout_cs_receiver_overloads(symbols, file_lang)
+
+    def _fanout_cs_receiver_overloads(self, symbols, file_lang):
+        # A C# call on another type's receiver names the method without an
+        # overload suffix: that type's overload list lives in its own file. Link
+        # the call to every overload, as subtype fan-out does. A call from inside
+        # the declaring type was already narrowed by argument types; keep it.
+        overload_siblings: dict[str, list[str]] = defaultdict(list)
+        for sid in symbols:
+            if "#" in sid:
+                overload_siblings[sid.partition("#")[0]].append(sid)
+        if not overload_siblings:
+            return
+        rows: list[tuple[str, str, str, str, int]] = []
+        for row in self.db.execute(
+            "SELECT source_file,source_id,target_id,kind,line FROM edges WHERE kind IN ('CALLS','TESTS')"
+        ).fetchall():
+            siblings = overload_siblings.get(row["target_id"])
+            if not siblings or file_lang.get(row["source_file"]) != "cs":
+                continue
+            owner = row["target_id"].rpartition(".")[0]
+            src = row["source_id"]
+            if src == owner or src.partition("#")[0].rpartition(".")[0] == owner:
+                continue
+            rows.extend((row["source_file"], src, s, row["kind"], row["line"]) for s in siblings)
+        if rows:
+            self.db.executemany("INSERT OR IGNORE INTO edges VALUES(?,?,?,?,?)", rows)
 
     def _read_protocol_and_abc_contracts(self, symbols):
         method_arities = {

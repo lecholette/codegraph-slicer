@@ -63,7 +63,7 @@ class FileAnalysis:
 # The import system, not attribute lookup on `pkg`, finds the part before it.
 MODULE_END = "|"
 TS_JS_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
-SUPPORTED_EXTENSIONS = (".py", ".java", *TS_JS_EXTENSIONS)
+SUPPORTED_EXTENSIONS = (".py", ".java", ".cs", *TS_JS_EXTENSIONS)
 _EXCLUDED_SUFFIXES = (".d.ts", ".min.js", ".bundle.js")
 _TS_JS_TEST_SUFFIXES = tuple(
     f"{tag}{ext}" for tag in (".test", ".spec") for ext in TS_JS_EXTENSIONS
@@ -86,6 +86,16 @@ def is_test_path(path: str) -> bool:
                 for part in parts[:-1]
             )
             or name.endswith(("Test.java", "Tests.java", "IT.java"))
+            or name.startswith("Test")
+        )
+    if path.endswith(".cs"):
+        return (
+            any(
+                part in {"test", "tests", "Test", "Tests"}
+                or part.endswith((".Tests", ".Test", ".UnitTests", ".IntegrationTests", "-test", "-tests"))
+                for part in parts[:-1]
+            )
+            or name.endswith(("Test.cs", "Tests.cs", "Spec.cs"))
             or name.startswith("Test")
         )
     if path.endswith(TS_JS_EXTENSIONS):
@@ -272,6 +282,10 @@ def extract_file(
         from .java_extractor import extract_java_file
 
         return extract_java_file(path, source, source_root)
+    if path.endswith(".cs"):
+        from .csharp_extractor import extract_csharp_file
+
+        return extract_csharp_file(path, source, source_root)
     if path.endswith(TS_JS_EXTENSIONS):
         from .ts_extractor import extract_typescript_file
 

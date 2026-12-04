@@ -46,7 +46,7 @@ _BRACE_FN_NODES = frozenset(
 _PY_SKIP_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.GeneratorExp)
 _BROAD_CATCH_NAMES = frozenset({"*", "Exception", "BaseException", "Throwable", "Error", "RuntimeException"})
 _COMMENT_NODES = frozenset({"comment", "line_comment", "block_comment"})
-_GRAMMAR_BY_EXT = {".java": "java", ".ts": "tsx", ".tsx": "tsx", ".jsx": "tsx"}
+_GRAMMAR_BY_EXT = {".java": "java", ".cs": "c_sharp", ".ts": "tsx", ".tsx": "tsx", ".jsx": "tsx"}
 _ACTIVE_ENV_TOKENS = frozenset({"1", "true", "yes", "on"})
 _MAX_LITERAL_LEN = 80
 
@@ -380,14 +380,23 @@ class _BraceContractScanner:
         parser = parser_for(grammar)
         data = body.encode("utf-8")
         root = parser.parse(data).root_node
-        if root.has_error:
+        fn = None if root.has_error else cls._first_fn_node(root)
+        if fn is None:
+            # Retry inside a class: covers parse errors and grammars (C#) that accept a bare
+            # method as a top-level local function, which is not a method node.
             data = f"class _ {{\n{body}\n}}".encode("utf-8")
-            root = parser.parse(data).root_node
+            fn = cls._first_fn_node(parser.parse(data).root_node)
+        if fn is None:
+            return data, None, False
+        fbody = fn.child_by_field_name("body") or child_of_type(fn, "block", "statement_block")
+        return data, fbody, cls._is_ctor_node(data, fn, grammar)
+
+    @staticmethod
+    def _first_fn_node(root):
         for node in scoped_descendants(root, set()):
             if node.type in _BRACE_FN_NODES:
-                fbody = node.child_by_field_name("body") or child_of_type(node, "block", "statement_block")
-                return data, fbody, cls._is_ctor_node(data, node, grammar)
-        return data, None, False
+                return node
+        return None
 
     @staticmethod
     def _first_literal_arg(data: bytes, args_node) -> str | None:

@@ -145,3 +145,32 @@ def test_slice_outline_records_omitted_data_contracts_under_tight_budget(tmp_pat
     ]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload.get("omitted", {}).get("data_contracts") == 1
+
+
+def _big_project(tmp_path):
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    body = "\n".join(f"    x{i} = {i} + {i} * 3  # padding line {i}" for i in range(300))
+    (proj / "big.py").write_text(f"def huge():\n{body}\n    return 1\n")
+    return proj
+
+
+def test_outline_on_overflow_applies_to_lazy_root_path(tmp_path, capsys):
+    proj = _big_project(tmp_path)
+    assert main(["slice", "--root", str(proj), "big.py:huge", "--max-tokens", "300", "--outline-on-overflow"]) == 0
+    assert json.loads(capsys.readouterr().out)
+
+
+def test_lazy_root_overflow_still_fails_without_flag(tmp_path, capsys):
+    proj = _big_project(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        main(["slice", "--root", str(proj), "big.py:huge", "--max-tokens", "300"])
+    assert exc.value.code == 2
+
+
+def test_include_imports_accepted_with_outline_on_overflow(tmp_path, capsys):
+    proj = _big_project(tmp_path)
+    assert main([
+        "slice", "--root", str(proj), "big.py:huge", "--max-tokens", "300",
+        "--outline-on-overflow", "--include-imports",
+    ]) == 0

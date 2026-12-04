@@ -22,7 +22,7 @@ from .data_contracts import extract_slice_data_contracts
 from .treesitter_support import node_text, parser_for, scoped_descendants
 from .ts_extractor import _TS_FUNCTION_NODES, _TS_TYPE_NODES
 
-_BRACE_LANG_EXTS = (".java", *TS_JS_EXTENSIONS)
+_BRACE_LANG_EXTS = (".java", ".cs", *TS_JS_EXTENSIONS)
 _BARREL_INDEX_NAMES = (
     "index.ts",
     "index.tsx",
@@ -250,7 +250,7 @@ def _anchor(store, anchor):
         java_cls = path.rsplit(".", 1)[-1]
         java_cand = f"{path}:{java_cls}.{target}"
         java_rows = store.rows(
-            "SELECT * FROM symbols WHERE symbol_id=? AND file_path LIKE '%.java'",
+            "SELECT * FROM symbols WHERE symbol_id=? AND (file_path LIKE '%.java' OR file_path LIKE '%.cs')",
             (java_cand,),
         )
         if java_rows:
@@ -259,7 +259,7 @@ def _anchor(store, anchor):
         java_cls = anchor.rsplit(".", 1)[-1]
         java_cand = f"{anchor}:{java_cls}"
         java_rows = store.rows(
-            "SELECT * FROM symbols WHERE symbol_id=? AND file_path LIKE '%.java'",
+            "SELECT * FROM symbols WHERE symbol_id=? AND (file_path LIKE '%.java' OR file_path LIKE '%.cs')",
             (java_cand,),
         )
         if java_rows:
@@ -269,7 +269,7 @@ def _anchor(store, anchor):
             outer_cls = cls_fqcn.rsplit(".", 1)[-1]
             java_method_cand = f"{cls_fqcn}:{outer_cls}.{member}"
             java_m_rows = store.rows(
-                "SELECT * FROM symbols WHERE symbol_id=? AND file_path LIKE '%.java'",
+                "SELECT * FROM symbols WHERE symbol_id=? AND (file_path LIKE '%.java' OR file_path LIKE '%.cs')",
                 (java_method_cand,),
             )
             if java_m_rows:
@@ -1377,7 +1377,7 @@ def _select_compact_methods(
         if _is_priority_compact_method(m, ctor_names, referenced_names, target_self_attrs)
     ]
     is_java_all = (
-        row["file_path"].endswith(".java")
+        row["file_path"].endswith((".java", ".cs"))
         and not referenced_names
         and len(candidate_methods) <= 18
     )
@@ -1488,7 +1488,7 @@ def _build_type_summaries(
                    AND qualname GLOB ? ORDER BY start_line, symbol_id""",
                 (row["file_path"], f"{row['qualname']}.*"),
             )
-            if row["file_path"].endswith(".java")
+            if row["file_path"].endswith((".java", ".cs"))
             else []
         )
         if row["file_path"].endswith(_BRACE_LANG_EXTS):

@@ -36,6 +36,7 @@ from .store import (
 )
 
 _JAVA_ROOT_MARKERS = ("src/main/java/", "src/test/java/", "src/", "app/", "java/")
+_CS_ROOT_MARKERS = ("src/", "app/")
 
 
 def _find_repo_files_index(provider: SourceProvider) -> dict[str, list[str]]:
@@ -66,7 +67,19 @@ def _resolve_head_to_path(provider: SourceProvider, head: str) -> str | None:
             return cand
     java_tail = f"{rel_mod}.java"
     matches = [p for p in provider.list_files() if p == java_tail or p.endswith("/" + java_tail)]
-    return matches[0] if len(matches) == 1 else None
+    if len(matches) == 1:
+        return matches[0]
+    for pfx in (*_CS_ROOT_MARKERS, ""):
+        cand = f"{pfx}{rel_mod}.cs"
+        if provider.file_exists(cand):
+            return cand
+    cs_tail = f"{rel_mod}.cs"
+    cs_matches = [p for p in provider.list_files() if p == cs_tail or p.endswith("/" + cs_tail)]
+    if len(cs_matches) == 1:
+        return cs_matches[0]
+    cs_leaf = rel_mod.rsplit("/", 1)[-1] + ".cs"
+    cs_leaf_matches = [p for p in provider.list_files() if p == cs_leaf or p.endswith("/" + cs_leaf)]
+    return cs_leaf_matches[0] if len(cs_leaf_matches) == 1 else None
 
 
 def _anchor_seed_info(provider: SourceProvider, anchor: str) -> tuple[str | None, str]:
@@ -128,7 +141,7 @@ def _resolve_target_to_paths(
     files_by_name: dict[str, list[str]],
 ) -> list[str]:
     clean = target.split(MODULE_END, 1)[0].split(":", 1)[0].strip()
-    if from_file.endswith(".java") and MODULE_END in target:
+    if from_file.endswith((".java", ".cs")) and MODULE_END in target:
         sym_tail = target.split(MODULE_END, 1)[1].split(":", 1)[0].strip()
         head_ident = sym_tail.split(".", 1)[0]
         if head_ident[:1].isupper():
@@ -153,6 +166,25 @@ def _resolve_target_to_paths(
                 if cand.endswith("/" + rel_tail) or cand == rel_tail:
                     found.append(cand)
                     return found
+    elif from_file.endswith(".cs"):
+        parts = clean.split(".")
+        for depth in (len(parts), max(1, len(parts) - 1)):
+            sub = parts[:depth]
+            rel_tail = "/".join(sub) + ".cs"
+            for pfx in (*_CS_ROOT_MARKERS, ""):
+                cand = pfx + rel_tail
+                if provider.file_exists(cand):
+                    found.append(cand)
+                    return found
+            leaf_name = sub[-1] + ".cs"
+            cands = files_by_name.get(leaf_name, ())
+            for cand in cands:
+                if cand.endswith("/" + rel_tail) or cand == rel_tail:
+                    found.append(cand)
+                    return found
+            if len(cands) == 1:
+                found.append(cands[0])
+                return found
     elif from_file.endswith(".py"):
         rel_mod = clean.replace(".", "/")
         prefixes = ["", "src/"]
@@ -214,7 +246,7 @@ def _populate_lazy_store(
     if not seed_paths:
         raise CodeGraphError(f"could not locate any seed files for anchors: {anchors!r}")
 
-    files_by_name = _find_repo_files_index(provider) if any(p.endswith(".java") for p in seed_paths) else {}
+    files_by_name = _find_repo_files_index(provider) if any(p.endswith((".java", ".cs")) for p in seed_paths) else {}
     java_prefixes = _java_source_prefixes(seed_paths)
 
     tsconfig_bytes = _read_ts_or_js_config_from_provider(provider)

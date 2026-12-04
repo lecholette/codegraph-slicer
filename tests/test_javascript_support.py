@@ -319,3 +319,17 @@ export function startCli() {
         }
         assert ("modern_service:ModernService.run", "legacy_helper:LegacyFormatter.formatName", "CALLS") in edges
         assert ("cli_entry:startCli", "modern_service:ModernService.run", "CALLS") in edges
+
+
+def test_ts_import_type_tolerance_does_not_mask_unrelated_syntax_error():
+    from codegraph_slicer import treesitter_support as t
+
+    def has_error(src: bytes) -> bool:
+        tree = t.parser_for("typescript").parse(src)
+        return t._has_non_jsx_syntax_error(tree.root_node, src, "typescript")
+
+    # genuine import type syntax the grammar mis-parses stays tolerated
+    assert not has_error(b'function f(x: import("m").Foo<string>) {}\n')
+    # a real error near an unrelated import() call must still be reported
+    assert has_error(b'const = 1;\n\nconst mod = import("m");\n')
+    assert has_error(b'const = 1;\n')
