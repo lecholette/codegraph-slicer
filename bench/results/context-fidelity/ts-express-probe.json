@@ -1,0 +1,32 @@
+{
+  "summary": {
+    "findings": 2,
+    "full_path_in_slice": 2,
+    "multi_file_findings": 2,
+    "median_slice_tokens": 405,
+    "median_slice_to_file_ratio": 1.893,
+    "errors": 0
+  },
+  "rows": [
+    {
+      "cwe": "CWE-78",
+      "sink": "src/jobs.ts:9",
+      "path_lines": 6,
+      "files": 2,
+      "missing": [],
+      "slice_tokens": 405,
+      "file_tokens": 214,
+      "error": null
+    },
+    {
+      "cwe": "CWE-89",
+      "sink": "src/store.ts:5",
+      "path_lines": 3,
+      "files": 2,
+      "missing": [],
+      "slice_tokens": 310,
+      "file_tokens": 239,
+      "error": null
+    }
+  ]
+}

@@ -1,0 +1,39 @@
+{
+  "summary": {
+    "repo": "express",
+    "lang": "typescript",
+    "commits_scored": 0,
+    "commits_skipped": 5,
+    "mean_recall": null,
+    "all_targets_found": 0,
+    "median_slice_tokens": null,
+    "max_tokens": 8000
+  },
+  "rows": [
+    {
+      "sha": "9efc29e280018dafc1f0617f3a3d28f4e463b7be",
+      "error": "no indexed source symbol in the diff",
+      "subject": "docs: fix pass-through typos (#7509)"
+    },
+    {
+      "sha": "9a34acf03cb818ff3f8bc40e44176e277a25cbb9",
+      "error": "no indexed source symbol in the diff",
+      "subject": "fix(res.send): preserve ETag generation with Transfer-Encoding (#7459)"
+    },
+    {
+      "sha": "18e5985b8a9d5e8423db0a9121f22bdaecd5b120",
+      "error": "no indexed source symbol in the diff",
+      "subject": "fix(res.send): add Content-Length header only if Transfer-Encoding is not present (#4893)"
+    },
+    {
+      "sha": "6cd404eb28ff861180f435b3015f8d0c8c0b44d4",
+      "error": "no indexed source symbol in the diff",
+      "subject": "fix: enhance req.acceptsCharsets method (#6088)"
+    },
+    {
+      "sha": "246f6f5aeebad1b9d6a0ea08cd96d3fe19f8f23c",
+      "error": "no indexed source symbol in the diff",
+      "subject": "fix: Remove `utils-merge` dependency - use spread syntax instead (#6091)"
+    }
+  ]
+}

@@ -1,0 +1,113 @@
+{
+  "summary": {
+    "repo": "flask",
+    "lang": "python",
+    "commits_scored": 6,
+    "commits_skipped": 0,
+    "mean_recall": 0.0,
+    "all_targets_found": 0,
+    "median_slice_tokens": 432,
+    "max_tokens": 8000
+  },
+  "rows": [
+    {
+      "sha": "329c32b916938d33fec41f40eb7ed854bf0b3e2b",
+      "anchors": [
+        "tests.test_testing:test_environ_base_default.index",
+        "tests.test_testing:test_environ_base_modified.index"
+      ],
+      "targets": [
+        "flask.app:Flask.default_config"
+      ],
+      "found": [],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 255,
+      "repo_tokens": 147149,
+      "subject": "fix dev"
+    },
+    {
+      "sha": "7203feabf723edae0286ae5dc64fec8ac4c91735",
+      "anchors": [
+        "tests.test_basic:test_run_from_config"
+      ],
+      "targets": [
+        "flask.app:Flask.run"
+      ],
+      "found": [],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 478,
+      "repo_tokens": 147231,
+      "subject": "Fix IPv6 server name parsing"
+    },
+    {
+      "sha": "de8429ffda8cfb54db175529e2bae72a24e1fa7e",
+      "anchors": [
+        "tests.test_testing:test_session_transaction_ipv6",
+        "tests.test_testing:test_session_transaction_ipv6.index"
+      ],
+      "targets": [
+        "flask.testing:FlaskClient.session_transaction"
+      ],
+      "found": [],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 281,
+      "repo_tokens": 147192,
+      "subject": "Fix IPv6 session transactions"
+    },
+    {
+      "sha": "e82db2ca3a22c9614c1987392c9cfaa8c6ce99ad",
+      "anchors": [
+        "tests.test_basic:test_provide_automatic_options_arg_disable",
+        "tests.test_basic:test_provide_automatic_options_arg_disable.index",
+        "tests.test_basic:test_provide_automatic_options_attr_disable",
+        "tests.test_basic:test_provide_automatic_options_attr_enable",
+        "tests.test_basic:test_provide_automatic_options_attr_enable.index",
+        "tests.test_basic:test_provide_automatic_options_method_disable"
+      ],
+      "targets": [
+        "flask.sansio.app:App.add_url_rule"
+      ],
+      "found": [],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 2582,
+      "repo_tokens": 146645,
+      "subject": "fix provide_automatic_options override"
+    },
+    {
+      "sha": "53b8f08218796d95764c5252bccd8a50a173a6fb",
+      "anchors": [
+        "tests.test_testing:test_redirect_session",
+        "tests.test_testing:test_redirect_session.get_session",
+        "tests.test_testing:test_redirect_session.index"
+      ],
+      "targets": [
+        "flask.testing:FlaskClient.open"
+      ],
+      "found": [],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 422,
+      "repo_tokens": 142970,
+      "subject": "push preserved contexts in correct order"
+    },
+    {
+      "sha": "fb54159861708558b5f5658ebdc14709d984361c",
+      "anchors": [
+        "tests.test_basic:test_session_secret_key_fallbacks"
+      ],
+      "targets": [
+        "flask.sessions:SecureCookieSessionInterface.get_signing_serializer"
+      ],
+      "found": [],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 432,
+      "repo_tokens": 143095,
+      "subject": "secret key rotation: fix key list ordering"
+    }
+  ]
+}

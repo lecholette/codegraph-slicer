@@ -1,0 +1,152 @@
+{
+  "summary": {
+    "repo": "codegraph-slicer",
+    "lang": "python",
+    "commits_scored": 5,
+    "commits_skipped": 0,
+    "mean_recall": 0.353,
+    "all_targets_found": 1,
+    "median_slice_tokens": 1591,
+    "max_tokens": 8000
+  },
+  "rows": [
+    {
+      "sha": "f20f0ed043adcf820f325b9b15223aab2564104e",
+      "anchors": [
+        "tests.test_v037_router_and_scale:test_cli_version_flag_reports_package_version",
+        "tests.test_v037_router_and_scale:test_version_and_scale_guard_helpers"
+      ],
+      "targets": [
+        "codegraph_slicer.cli:main"
+      ],
+      "found": [
+        "codegraph_slicer.cli:main"
+      ],
+      "recall": 1.0,
+      "all_found": true,
+      "slice_tokens": 1026,
+      "repo_tokens": 345127,
+      "subject": "fix(cli): --version reads __version__; release v0.3.17 (#33)"
+    },
+    {
+      "sha": "c5ca130c67cab879ec5ed9f50179a53a8a2dd759",
+      "anchors": [
+        "tests.test_xml_format:test_hybrid_strips_control_chars_normalizes_multiline_and_handles_tight_map_budget",
+        "tests.test_xml_format:test_impact_format_hybrid"
+      ],
+      "targets": [
+        "codegraph_slicer.cli:_OutlinePayloadEstimator",
+        "codegraph_slicer.cli:_OutlinePayloadEstimator.__call__",
+        "codegraph_slicer.cli:_OutlinePayloadEstimator.__init__",
+        "codegraph_slicer.cli:_OutlinePayloadEstimator._render_tokens_fn",
+        "codegraph_slicer.cli:_OutlinePayloadEstimator.estimate_outline",
+        "codegraph_slicer.cli:_hybrid_text",
+        "codegraph_slicer.cli:_render_budget_estimator",
+        "codegraph_slicer.cli:_scale_render_estimator",
+        "codegraph_slicer.cli:_xml_data_contracts",
+        "codegraph_slicer.cli:render_xml_report"
+      ],
+      "found": [
+        "codegraph_slicer.cli:render_xml_report"
+      ],
+      "recall": 0.1,
+      "all_found": false,
+      "slice_tokens": 1016,
+      "repo_tokens": 305346,
+      "subject": "fix(cli): harden hybrid XML escaping/budget estimator and clean call_impact formatting (#2"
+    },
+    {
+      "sha": "ffd7c98b5c15b598159378a0f86eb7acef4176fd",
+      "anchors": [
+        "tests.test_v037_router_and_scale:test_version_and_scale_guard_helpers",
+        "tests.test_xml_format:test_impact_format_hybrid",
+        "tests.test_xml_format:test_map_outline_format_hybrid_and_scale_recommendation",
+        "tests.test_xml_format:test_slice_outline_format_hybrid_xml_escaping_with_diagnostics"
+      ],
+      "targets": [
+        "codegraph_slicer.cli:_scale_render_estimator.estimate",
+        "codegraph_slicer.cli:main",
+        "codegraph_slicer.cli:render_xml_report"
+      ],
+      "found": [
+        "codegraph_slicer.cli:main"
+      ],
+      "recall": 0.333,
+      "all_found": false,
+      "slice_tokens": 1591,
+      "repo_tokens": 304312,
+      "subject": "feat(cli): extend --format hybrid to map --outline and impact, escape XML fields, fix esti"
+    },
+    {
+      "sha": "6418209a2b41191c711160868cc5d943b2e51c6e",
+      "anchors": [
+        "tests.test_lazy_slicer_github:test_cli_unknown_origin_rejected_in_local_and_falls_back_in_auto",
+        "tests.test_lazy_slicer_github:test_pinned_local_tsconfig_uses_commit_snapshot_and_remote_uses_base",
+        "tests.test_source_provider:test_blob_cache_accounts_for_tree_size_and_reclaims_expired_trees",
+        "tests.test_source_provider:test_blob_cache_roundtrip_ttl_and_lru_eviction",
+        "tests.test_source_provider:test_gh_provider_enforces_github_host_and_url_encodes_ref",
+        "tests.test_source_provider:test_gh_provider_enforces_github_host_and_url_encodes_ref.fake_run"
+      ],
+      "targets": [
+        "codegraph_slicer.cli:main",
+        "codegraph_slicer.lazy_slicer:_anchor_seed_info",
+        "codegraph_slicer.lazy_slicer:_populate_lazy_store",
+        "codegraph_slicer.lazy_slicer:_read_ts_or_js_config_from_provider",
+        "codegraph_slicer.lazy_slicer:_resolve_head_to_path",
+        "codegraph_slicer.source_provider:BlobCache",
+        "codegraph_slicer.source_provider:BlobCache._evict_locked",
+        "codegraph_slicer.source_provider:BlobCache._init_db",
+        "codegraph_slicer.source_provider:BlobCache.delete_blob",
+        "codegraph_slicer.source_provider:BlobCache.put_blob",
+        "codegraph_slicer.source_provider:BlobCache.put_tree",
+        "codegraph_slicer.source_provider:GitHubCliProvider._run_gh",
+        "codegraph_slicer.source_provider:GitHubCliProvider.read_files_batch",
+        "codegraph_slicer.source_provider:GitHubCliProvider.resolve_ref",
+        "codegraph_slicer.source_provider:LocalGitProvider",
+        "codegraph_slicer.source_provider:LocalGitProvider._read_safe_workspace_bytes",
+        "codegraph_slicer.source_provider:LocalGitProvider.grep",
+        "codegraph_slicer.source_provider:NoOpCache.delete_blob"
+      ],
+      "found": [
+        "codegraph_slicer.cli:main",
+        "codegraph_slicer.source_provider:BlobCache",
+        "codegraph_slicer.source_provider:BlobCache.put_blob",
+        "codegraph_slicer.source_provider:BlobCache.put_tree",
+        "codegraph_slicer.source_provider:GitHubCliProvider.resolve_ref",
+        "codegraph_slicer.source_provider:LocalGitProvider"
+      ],
+      "recall": 0.333,
+      "all_found": false,
+      "slice_tokens": 2890,
+      "repo_tokens": 302185,
+      "subject": "fix(source-provider): harden GH_HOST, ref encoding, origin checks, cache integrity, and sn"
+    },
+    {
+      "sha": "7b11d8a89c518c055ecde30715f04ff1ccfa4b38",
+      "anchors": [
+        "tests.test_data_awareness:test_jpa_entity_contracts_and_annotations_preserved_in_slice_xml",
+        "tests.test_data_awareness:test_python_sqlalchemy_model_emits_data_contract_and_plain_code_omits_it"
+      ],
+      "targets": [
+        "codegraph_slicer.data_contracts:_extract_java_entity_contract",
+        "codegraph_slicer.data_contracts:_extract_python_orm_contract",
+        "codegraph_slicer.data_contracts:_extract_table_name",
+        "codegraph_slicer.data_contracts:_has_unclosed_ann_paren",
+        "codegraph_slicer.data_contracts:_py_call_name",
+        "codegraph_slicer.data_contracts:_py_orm_col_name",
+        "codegraph_slicer.data_contracts:_py_stmt_col_and_table",
+        "codegraph_slicer.data_contracts:_scan_balanced_parens",
+        "codegraph_slicer.data_contracts:_scan_java_fields",
+        "codegraph_slicer.data_contracts:_strip_leading_annotations",
+        "codegraph_slicer.slicer:_slice_context_in_snapshot",
+        "codegraph_slicer.slicer:_slice_context_in_snapshot.result"
+      ],
+      "found": [],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 2032,
+      "repo_tokens": 270222,
+      "subject": "fix(data-contracts): harden JPA/ORM parsing and fail-open budget guards (#24)"
+    }
+  ]
+}
