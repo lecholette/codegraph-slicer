@@ -31,6 +31,7 @@ from .slicer import (
     tokens_for_length,
 )
 from .store import GraphStore, StaleSnapshotError, sync_atomically
+from .taint import query_taint, render_taint_markdown
 
 _DEPENDENCIES = (("DATA_DEP", "data ←"), ("CONTROL_DEP", "control ←"))
 _ENDPOINTS = ("entry", "exit")
@@ -1118,7 +1119,31 @@ def main(argv=None):
     flow.add_argument("--data-only", action="store_true", help="exclude control-dependence edges")
     flow.add_argument("--compact", action="store_true", help="emit versioned columnar flow JSON; full JSON is the recovery path")
     flow.add_argument("--max-tokens", type=int, default=8000, help="estimated printed flow output budget (default: 8000)")
-    delta = sub.add_parser(
+    taint = sub.add_parser(
+        "taint",
+        help="track interprocedural taint from sources to sinks",
+        description=(
+            "Compose function-local taint summaries along resolved CALLS edges to\n"
+            "report source-to-sink paths. Sources, sinks, and sanitizers come from\n"
+            "the built-in Python specification or from --spec JSON. This is static\n"
+            "approximation: there is no points-to analysis, heap and fields are\n"
+            "approximated, and decorators are transparent."
+        ),
+        epilog=(
+            "Example: codegraph-slicer taint --db graph.sqlite --sink-cwe CWE-78\n"
+            "Next: inspect each finding's step path; treat results as review leads, not proofs."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    taint.add_argument("--db", "--database", dest="db", required=True, help="existing indexed SQLite snapshot, opened read-only")
+    taint.add_argument("--snapshot", action="store_true", help="explicitly query cached historical bytes without checking source freshness")
+    taint.add_argument("--spec", default=None, help="JSON taint specification extending the built-in Python spec")
+    taint.add_argument("--from", dest="from_anchor", default=None, help="only findings whose source lies in this anchor")
+    taint.add_argument("--sink-cwe", default=None, help="only report findings for this CWE (for example CWE-78)")
+    taint.add_argument("--max-depth", type=int, default=4, help="maximum interprocedural hops (default: 4)")
+    taint.add_argument("--max-paths", type=int, default=50, help="maximum findings returned (default: 50)")
+    taint.add_argument("--format", choices=("json", "markdown"), default="json", help="output representation (default: json)")
+    delta = sub.add_parser(""
         "delta",
         help="compare indexed base and head snapshots",
         description=(
@@ -1163,7 +1188,7 @@ def main(argv=None):
     routing.add_argument("--db", "--database", dest="db", required=True, help="existing indexed SQLite database")
     routing.add_argument("--snapshot", action="store_true", help="explicitly query cached historical bytes without checking source freshness")
     routing.add_argument("--prompt", required=True, help="task prompt to route against the indexed codegraph")
-    for command in (sync, mapping, slicing, impact, flow, delta, routing):
+    for command in (sync, mapping, slicing, impact, flow, delta, routing):  # taint defines --format itself
         command.add_argument("--format", choices=("json", "markdown", "xml", "hybrid"), default="json", help="output representation (default: json)")
     args = parser.parse_args(argv)
     if args.cmd == "delta" and args.edge_sample_limit is not None and args.edge_sample_limit < 1:
@@ -1382,6 +1407,14 @@ def main(argv=None):
                                 )))
                             ),
                         )
+                elif args.cmd == "taint":
+                    if not args.snapshot:
+                        store.assert_fresh()
+                    result = query_taint(
+                        store, spec=args.spec, from_anchor=args.from_anchor,
+                        sink_cwe=args.sink_cwe, max_depth=args.max_depth,
+                        max_paths=args.max_paths,
+                    )
                 elif args.cmd == "impact":
                     if not args.snapshot:
                         store.assert_fresh()
@@ -1429,7 +1462,13 @@ def main(argv=None):
                                 )
                             except RequiredAnchorOverflow:
                                 raise full_overflow
-        if args.format == "markdown":
+        if args.cmd == "taint":
+            rendered = (
+                render_taint_markdown(result)
+                if args.format == "markdown"
+                else json.dumps(result.to_dict(), ensure_ascii=False, separators=(",", ":"))
+            )
+        elif args.format == "markdown":
             rendered = _markdown(result)
         elif args.format in ("xml", "hybrid"):
             rendered = _xml(result, hybrid=(args.format == "hybrid"))

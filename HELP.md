@@ -17,6 +17,7 @@ codegraph-slicer map --db /tmp/project.sqlite
 codegraph-slicer slice --db /tmp/project.sqlite package.module:run
 codegraph-slicer impact package.module:run --db /tmp/project.sqlite --max-depth 3 --max-nodes 200
 codegraph-slicer flow package.module:run --db /tmp/project.sqlite --variable total
+codegraph-slicer taint --db /tmp/project.sqlite --sink-cwe CWE-78
 ```
 
 To try it on the bundled example from a checkout:
@@ -656,6 +657,50 @@ module (`pkg.Name = x`), module `__getattr__`, and `sys.modules` replacement.
 `CALLS` edges are static; runtime rebinding can falsify them. Budgets are deterministic size estimates,
 not exact model tokenizer counts. No speed or fixed compression-ratio guarantee
 is made.
+
+### `taint`
+
+```text
+codegraph-slicer taint --db DATABASE [--spec FILE.json] [--from ANCHOR]
+                       [--sink-cwe CWE] [--max-depth N] [--max-paths N]
+                       [--snapshot] [--format json|markdown]
+```
+
+`taint` composes function-local taint summaries along resolved `CALLS` edges.
+Each function is first analyzed with the same validation rules as `flow`;
+functions the flow engine cannot model are reported under
+`diagnostics.opaque_functions` and treated as opaque pass-throughs rather than
+aborting the query. Summaries are iterated to a fixed point; if the bounded
+iteration cap is reached, the output records `diagnostics.iteration_cap`.
+
+Each finding contains `cwe`, source `{file,line,expr}`, sink
+`{file,line,call,arg}`, an ordered `steps` list (`source`, `assign`, `param`,
+`return`, `arg`, `sink`), and `hops`. `--max-depth` bounds call hops;
+`--max-paths` bounds returned findings. Ordering is deterministic. `--from`
+restricts findings whose source expression lies in the resolved anchor's
+function, and `--sink-cwe` filters by CWE.
+
+The built-in Python spec lives in `codegraph_slicer/taint_specs.py`: request
+data (Flask/Werkzeug/Django/Starlette, plus `Request`-annotated parameters),
+`input()`, `sys.argv`, and `os.environ` are sources; shell (CWE-78), SQL
+(CWE-89), dynamic code (CWE-95), path (CWE-22), deserialization (CWE-502),
+outbound request (CWE-918), and template (CWE-79) calls are sinks;
+`shlex.quote`, numeric casts, `os.path.basename`, `secure_filename`, HTML
+escapes, and `bleach.clean` are sanitizers. Sink entries may set
+`"match": "method"` (match the final method name regardless of receiver, as the
+SQL rules do for `.execute`/`.executemany`) and `"arg_name"` (also inspect a
+named keyword argument). A `--spec` JSON file with the same shape merges by
+entry `id`: same-id entries replace, new ids extend.
+
+Precision is unsound by design: no points-to or alias analysis, heap and object
+fields approximated by root name, flow-insensitive branch/loop merges, only
+statically resolved calls composing, dynamic dispatch unmodeled, decorators
+transparent, and unresolved calls assumed to pass arguments through unless the
+callee matches a sanitizer or sink. Method calls resolve from constructor
+receivers, constructor-assigned locals, and `self.`, with keyword arguments
+bound to parameters by name. Receiver-agnostic method sinks can flag unrelated
+objects that share a method name. Non-Python functions are skipped. Treat
+findings as review leads, not proof.
 
 ### Go and Rust
 
