@@ -340,6 +340,35 @@ codegraph-slicer delta --base-db "$GRAPH" --head-db /tmp/head.sqlite \
   --forbid-import com.enterprise.runtime com.enterprise.execution --max-tokens 8000
 ```
 
+### 5. Track Interprocedural Taint (`taint`)
+
+`taint` composes function-local summaries along resolved `CALLS` edges to report source-to-sink paths with a CWE. It reuses the `flow` engine for each function, then iterates a summary fixed point so a route handler's request data can be followed through helpers into a shell, SQL, path, deserialization, SSRF, or template sink.
+
+```sh
+# Every CWE-78 (command injection) path in the snapshot:
+codegraph-slicer taint --db "$GRAPH" --sink-cwe CWE-78 --format markdown
+
+# Only findings whose source lives in one handler:
+codegraph-slicer taint --db "$GRAPH" --from src/api/views.py:upload
+
+# Extend the built-in source/sink/sanitizer spec with project-specific rules:
+codegraph-slicer taint --db "$GRAPH" --spec taint-spec.json --format json
+```
+
+Each finding reports `cwe`, the source file/line/expression, the sink file/line/call, `hops`, and an ordered `steps` path (`source`, `assign`, `param`, `return`, `arg`, `sink`). `--max-depth` bounds call hops and `--max-paths` bounds output. Functions that the `flow` engine cannot model become opaque: they are listed under `diagnostics.opaque_functions` and conservatively pass arguments through to their return value.
+
+The built-in spec covers Flask/Django/FastAPI request data, `input()`, `sys.argv`, and `os.environ` as sources; `shlex.quote`, integer/float casts, `os.path.basename`, `secure_filename`, `html.escape`, and `bleach.clean` as sanitizers; and shell, SQL, dynamic-code, path, deserialization, outbound-request, and template sinks. A `--spec` JSON file merges over the defaults by entry `id`, so custom sinks extend rather than replace the built-ins. Sink entries may set `"match": "method"` to match the final method name regardless of receiver (the built-in SQL rules use this, so `cur.execute`, `self.db.session.execute`, and `conn.executemany` all match), and `"arg_name"` to also inspect a named keyword argument when no positional argument is present.
+
+**Precision limits (read findings as review leads, not proof):**
+
+- There is no points-to or alias analysis. Heap objects, container elements, and object fields are approximated by the root variable name, so distinct values merged into one container share taint.
+- Dynamic dispatch, `getattr`, reflection, and monkey-patching are not modeled; only statically resolved `CALLS` edges compose. Method calls are additionally resolved from constructor receivers (`R().find`), locals assigned a constructor (`r = R(); r.find`), and `self.` inside a class; keyword arguments bind to callee parameters by name, with `**kwargs` bound conservatively.
+- Method sinks declared with `"match": "method"` are receiver-agnostic, so an unrelated object exposing the same method name (for example an ORM or dataframe `.execute`) can produce a false positive. Module-function sinks remain matched by dotted name, so `foo.system(x)` does not match `os.system`.
+- Decorators are transparent. A decorator that drops, rewrites, or sanitizes its wrapper's arguments is not modeled, so results through decorated functions are conservative in both directions.
+- Branch and loop merge is flow-insensitive: a variable is tainted if any definition of it is tainted. This can report paths that no single execution reaches.
+- Unresolved calls are assumed to pass their arguments through to their return value unless the callee name matches a sanitizer or sink.
+- Non-Python code and functions the `flow` engine rejects are skipped or treated as opaque; absence of a finding is not a guarantee of safety.
+
 ---
 
 ## Using codegraph-slicer and datagraph-slicer Together
@@ -522,6 +551,7 @@ On small repositories with no monoliths (`ScaleRecommendation` reports `bypass_s
 | **`slice`** | Bounded XML/Hybrid/Markdown/JSON context slice (`--db` for indexed snapshots, `--root` for local lazy slicing, or `--repo` for remote GitHub lazy slicing via `gh` CLI; `--ref`, `--source-mode`, `--cache-dir`, `--no-cache`, `--refresh-cache`, `--max-files`, `--max-hops`, `--no-callers`; `--target-mode full\|skeleton`; `--dedup-session`; `--outline`), including lightweight ORM `<data_contracts>` (table, filters, columns, relations, PII) for JPA entities, SQLAlchemy models, EF Core entities, gorm structs, and diesel/sqlx models when they appear in the slice. |
 | **`impact`** | Bounded transitive caller reachability (`--max-depth`, `--max-nodes`, `--unknown-boundaries`; JSON/Markdown/XML/Hybrid). |
 | **`flow`** | Intraprocedural Python control/data-flow slice (`--variable`, `--line`, `--direction backward\|forward`, `--data-only`, `--compact`). Python anchors only. |
+| **`taint`** | Interprocedural source-to-sink taint over resolved `CALLS` edges (`--spec`, `--from`, `--sink-cwe`, `--max-depth`, `--max-paths`; JSON/Markdown). Python only. |
 | **`delta`** | Base-vs-head snapshot diff reporting modified symbols, added/removed edges, new cycles, complexity drift, and `--forbid-import` violations (`--projection legacy\|v2`). |
 
 ### Language Support Matrix
