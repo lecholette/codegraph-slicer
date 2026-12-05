@@ -1,0 +1,242 @@
+{
+  "summary": {
+    "findings": 23,
+    "full_path_in_slice": 23,
+    "multi_file_findings": 0,
+    "median_slice_tokens": 411,
+    "median_slice_to_file_ratio": 0.191,
+    "errors": 0
+  },
+  "rows": [
+    {
+      "cwe": "CWE-22",
+      "sink": "admin_panel/views.py:206",
+      "path_lines": 2,
+      "files": 1,
+      "missing": [],
+      "slice_tokens": 711,
+      "file_tokens": 2645,
+      "error": null
+    },
+    {
+      "cwe": "CWE-22",
+      "sink": "admin_panel/views.py:238",
+      "path_lines": 2,
+      "files": 1,
+      "missing": [],
+      "slice_tokens": 373,
+      "file_tokens": 2645,
+      "error": null
+    },
+    {
+      "cwe": "CWE-22",
+      "sink": "admin_panel/views.py:268",
+      "path_lines": 2,
+      "files": 1,
+      "missing": [],
+      "slice_tokens": 386,
+      "file_tokens": 2645,
+      "error": null
+    },
+    {
+      "cwe": "CWE-22",
+      "sink": "admin_panel/views.py:309",
+      "path_lines": 2,
+      "files": 1,
+      "missing": [],
+      "slice_tokens": 387,
+      "file_tokens": 2645,
+      "error": null
+    },
+    {
+      "cwe": "CWE-502",
+      "sink": "cart/views.py:234",
+      "path_lines": 3,
+      "files": 1,
+      "missing": [],
+      "slice_tokens": 500,
+      "file_tokens": 2292,
+      "error": null
+    },
+    {
+      "cwe": "CWE-78",
+      "sink": "admin_panel/views.py:71",
+      "path_lines": 3,
+      "files": 1,
+      "missing": [],
+      "slice_tokens": 673,
+      "file_tokens": 2645,
+      "error": null
+    },
+    {
+      "cwe": "CWE-78",
+      "sink": "admin_panel/views.py:110",
+      "path_lines": 2,
+      "files": 1,
+      "missing": [],
+      "slice_tokens": 352,
+      "file_tokens": 2645,
+      "error": null
+    },
+    {
+      "cwe": "CWE-78",
+      "sink": "admin_panel/views.py:137",
+      "path_lines": 2,
+      "files": 1,
+      "missing": [],
+      "slice_tokens": 410,
+      "file_tokens": 2645,
+      "error": null
+    },
+    {
+      "cwe": "CWE-78",
+      "sink": "admin_panel/views.py:340",
+      "path_lines": 3,
+      "files": 1,
+      "missing": [],
+      "slice_tokens": 320,
+      "file_tokens": 2645,
+      "error": null
+    },
+    {
+      "cwe": "CWE-78",
+      "sink": "admin_panel/views.py:340",
+      "path_lines": 3,
+      "files": 1,
+      "missing": [],
+      "slice_tokens": 320,
+      "file_tokens": 2645,
+      "error": null
+    },
+    {
+      "cwe": "CWE-89",
+      "sink": "authentication/views.py:76",
+      "path_lines": 3,
+      "files": 1,
+      "missing": [],
+      "slice_tokens": 1015,
+      "file_tokens": 2099,
+      "error": null
+    },
+    {
+      "cwe": "CWE-89",
+      "sink": "authentication/views.py:121",
+      "path_lines": 3,
+      "files": 1,
+      "missing": [],
+      "slice_tokens": 414,
+      "file_tokens": 2099,
+      "error": null
+    },
+    {
+      "cwe": "CWE-89",
+      "sink": "catalog/views.py:119",
+      "path_lines": 3,
+      "files": 1,
+      "missing": [],
+      "slice_tokens": 837,
+      "file_tokens": 1834,
+      "error": null
+    },
+    {
+      "cwe": "CWE-89",
+      "sink": "catalog/views.py:119",
+      "path_lines": 2,
+      "files": 1,
+      "missing": [],
+      "slice_tokens": 837,
+      "file_tokens": 1834,
+      "error": null
+    },
+    {
+      "cwe": "CWE-89",
+      "sink": "catalog/views.py:119",
+      "path_lines": 2,
+      "files": 1,
+      "missing": [],
+      "slice_tokens": 837,
+      "file_tokens": 1834,
+      "error": null
+    },
+    {
+      "cwe": "CWE-89",
+      "sink": "catalog/views.py:166",
+      "path_lines": 4,
+      "files": 1,
+      "missing": [],
+      "slice_tokens": 463,
+      "file_tokens": 1834,
+      "error": null
+    },
+    {
+      "cwe": "CWE-89",
+      "sink": "catalog/views.py:222",
+      "path_lines": 3,
+      "files": 1,
+      "missing": [],
+      "slice_tokens": 457,
+      "file_tokens": 1834,
+      "error": null
+    },
+    {
+      "cwe": "CWE-918",
+      "sink": "webhooks/views.py:80",
+      "path_lines": 2,
+      "files": 1,
+      "missing": [],
+      "slice_tokens": 785,
+      "file_tokens": 2154,
+      "error": null
+    },
+    {
+      "cwe": "CWE-918",
+      "sink": "webhooks/views.py:126",
+      "path_lines": 2,
+      "files": 1,
+      "missing": [],
+      "slice_tokens": 411,
+      "file_tokens": 2154,
+      "error": null
+    },
+    {
+      "cwe": "CWE-918",
+      "sink": "webhooks/views.py:126",
+      "path_lines": 3,
+      "files": 1,
+      "missing": [],
+      "slice_tokens": 411,
+      "file_tokens": 2154,
+      "error": null
+    },
+    {
+      "cwe": "CWE-918",
+      "sink": "webhooks/views.py:160",
+      "path_lines": 2,
+      "files": 1,
+      "missing": [],
+      "slice_tokens": 385,
+      "file_tokens": 2154,
+      "error": null
+    },
+    {
+      "cwe": "CWE-918",
+      "sink": "webhooks/views.py:192",
+      "path_lines": 2,
+      "files": 1,
+      "missing": [],
+      "slice_tokens": 360,
+      "file_tokens": 2154,
+      "error": null
+    },
+    {
+      "cwe": "CWE-918",
+      "sink": "webhooks/views.py:192",
+      "path_lines": 2,
+      "files": 1,
+      "missing": [],
+      "slice_tokens": 360,
+      "file_tokens": 2154,
+      "error": null
+    }
+  ]
+}

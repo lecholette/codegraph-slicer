@@ -1,0 +1,172 @@
+{
+  "summary": {
+    "repo": "gson",
+    "lang": "java",
+    "commits_scored": 8,
+    "commits_skipped": 0,
+    "mean_recall": 0.062,
+    "all_targets_found": 0,
+    "mean_recall_by_name": 0.188,
+    "median_slice_tokens": 4045,
+    "max_tokens": 8000
+  },
+  "rows": [
+    {
+      "sha": "33f760fa9e8de65ea0baebd017bb16074025f9b5",
+      "anchors": [
+        "com.google.gson.protobuf.functional.LegacyProtoTypeAdapterFactoryTest:LegacyProtoTypeAdapterFactoryTest.SHARED_TEST_MESSAGES"
+      ],
+      "targets": [
+        "com.google.gson.protobuf.LegacyProtoTypeAdapterFactory:LegacyProtoTypeAdapterFactory.Adapter.read"
+      ],
+      "found": [],
+      "found_by_name": [],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 429,
+      "repo_tokens": 536245,
+      "subject": "Fix unsigned protobuf presence mask for bit 31 (#3204)"
+    },
+    {
+      "sha": "fdb93ae603b2f0fe47a3e510e2e3ede6e159a2ab",
+      "anchors": [
+        "com.google.gson.internal.bind.JsonTreeWriterTest:JsonTreeWriterTest.testStrictWriterAcceptsFiniteBigDecimalAboveDoubleMax",
+        "com.google.gson.internal.bind.JsonTreeWriterTest:JsonTreeWriterTest.testStrictWriterAcceptsFiniteBigIntegerAboveDoubleMax"
+      ],
+      "targets": [
+        "com.google.gson.internal.bind.JsonTreeWriter:JsonTreeWriter.value#7"
+      ],
+      "found": [],
+      "found_by_name": [
+        "com.google.gson.internal.bind.JsonTreeWriter:JsonTreeWriter.value#7"
+      ],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 4045,
+      "repo_tokens": 529151,
+      "subject": "fix: JsonTreeWriter accepts finite BigDecimal/BigInteger like JsonWriter (#3035)"
+    },
+    {
+      "sha": "8a3638f228b948c78a49f7a55bf5f024e4c24e62",
+      "anchors": [
+        "com.google.gson.internal.bind.util.ISO8601UtilsTest:ISO8601UtilsTest.testDateParseInvalidDay",
+        "com.google.gson.internal.bind.util.ISO8601UtilsTest:ISO8601UtilsTest.testDateParseInvalidMonth",
+        "com.google.gson.internal.bind.util.ISO8601UtilsTest:ISO8601UtilsTest.testDateParseInvalidTime",
+        "com.google.gson.internal.bind.util.ISO8601UtilsTest:ISO8601UtilsTest.testDateParseInvalidTimezoneIndicator",
+        "com.google.gson.internal.bind.util.ISO8601UtilsTest:ISO8601UtilsTest.testDateParseInvalidZTimezone",
+        "com.google.gson.internal.bind.util.ISO8601UtilsTest:ISO8601UtilsTest.testDateParseNoTimezoneIndicator"
+      ],
+      "targets": [
+        "com.google.gson.internal.bind.DefaultDateTypeAdapter:DefaultDateTypeAdapter.deserializeToDate",
+        "com.google.gson.internal.bind.util.ISO8601Utils:ISO8601Utils",
+        "com.google.gson.internal.bind.util.ISO8601Utils:ISO8601Utils.parse"
+      ],
+      "found": [],
+      "found_by_name": [],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 859,
+      "repo_tokens": 525412,
+      "subject": "Fix `ISO8601Utils#parse` time zone validation (#3131)"
+    },
+    {
+      "sha": "e83ef91dc7614e6f8fb5ea8dd3fd67530602f05c",
+      "anchors": [
+        "com.google.gson.functional.PrimitiveTest:PrimitiveTest.testToJsonTreePreservesIntegralType"
+      ],
+      "targets": [
+        "com.google.gson.internal.bind.TypeAdapters:TypeAdapters.BYTE",
+        "com.google.gson.internal.bind.TypeAdapters:TypeAdapters.INTEGER",
+        "com.google.gson.internal.bind.TypeAdapters:TypeAdapters.SHORT"
+      ],
+      "found": [],
+      "found_by_name": [],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 7556,
+      "repo_tokens": 515273,
+      "subject": "fix: Preserve integral Number type in toJsonTree for byte/short/int (#2998)"
+    },
+    {
+      "sha": "6c06cbc679fc088fbc36117c9e45244b6b1fe9c4",
+      "anchors": [
+        "com.google.gson.functional.DefaultTypeAdaptersTest:DefaultTypeAdaptersTest.testUriRoundTripWithStringValueNull",
+        "com.google.gson.functional.DefaultTypeAdaptersTest:DefaultTypeAdaptersTest.testUrlDeserializationOfNullString"
+      ],
+      "targets": [
+        "com.google.gson.internal.bind.TypeAdapters:TypeAdapters.URI",
+        "com.google.gson.internal.bind.TypeAdapters:TypeAdapters.URL"
+      ],
+      "found": [],
+      "found_by_name": [],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 7445,
+      "repo_tokens": 514392,
+      "subject": "Fix URI and URL adapters deserializing the string \"null\" as null (#3144)"
+    },
+    {
+      "sha": "845664ba1c307e6c1910d07cfed2f622e0ad8df1",
+      "anchors": [
+        "com.google.gson.stream.JsonReaderTest:JsonReaderTest.testRepeatedBom"
+      ],
+      "targets": [
+        "com.google.gson.stream.JsonReader:JsonReader.fillBuffer"
+      ],
+      "found": [],
+      "found_by_name": [],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 3579,
+      "repo_tokens": 505329,
+      "subject": "Correct logic for BOM detection. (#3137)"
+    },
+    {
+      "sha": "8b4b55051489132190cb8d1c61eb9dc7f5381295",
+      "anchors": [
+        "com.google.gson.stream.JsonReaderTest:JsonReaderTest.testStrictModeAllowsPairedSurrogates",
+        "com.google.gson.stream.JsonReaderTest:JsonReaderTest.testStrictModeRejectsUnpairedSurrogates"
+      ],
+      "targets": [
+        "com.google.gson.stream.JsonReader:JsonReader",
+        "com.google.gson.stream.JsonReader:JsonReader.nextQuotedValue"
+      ],
+      "found": [
+        "com.google.gson.stream.JsonReader:JsonReader"
+      ],
+      "found_by_name": [
+        "com.google.gson.stream.JsonReader:JsonReader"
+      ],
+      "recall": 0.5,
+      "all_found": false,
+      "slice_tokens": 3878,
+      "repo_tokens": 501224,
+      "subject": "fix: reject unpaired surrogates in strict JSON (#3116)"
+    },
+    {
+      "sha": "dae37cf0fe12235b76fb09f01118a0a8c8823f42",
+      "anchors": [
+        "com.google.gson.functional.DefaultTypeAdaptersTest:DefaultTypeAdaptersTest.testUriDeserializationError",
+        "com.google.gson.functional.DefaultTypeAdaptersTest:DefaultTypeAdaptersTest.testUrlDeserializationError",
+        "com.google.gson.functional.JavaUtilConcurrentAtomicTest:JavaUtilConcurrentAtomicTest.testAtomicLongArrayWithNullElement",
+        "com.google.gson.functional.MapAsArrayTypeAdapterTest:MapAsArrayTypeAdapterTest.testDuplicateKeyWithNullFirstValueArrayForm",
+        "com.google.gson.functional.MapAsArrayTypeAdapterTest:MapAsArrayTypeAdapterTest.testTwoTypesCollapseToOneDeserialize",
+        "com.google.gson.functional.MapTest:MapTest.testMapDeserializationWithDuplicateKeys"
+      ],
+      "targets": [
+        "com.google.gson.internal.bind.MapTypeAdapterFactory:MapTypeAdapterFactory.Adapter.read",
+        "com.google.gson.internal.bind.TypeAdapters:TypeAdapters.CHARACTER",
+        "com.google.gson.internal.bind.TypeAdapters:TypeAdapters.URI",
+        "com.google.gson.internal.bind.TypeAdapters:TypeAdapters.URL",
+        "com.google.gson.internal.bind.TypeAdapters:TypeAdapters.atomicLongArrayAdapter"
+      ],
+      "found": [],
+      "found_by_name": [],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 7348,
+      "repo_tokens": 497992,
+      "subject": "Fix some adapter exceptions not including JSON document location (#3096)"
+    }
+  ]
+}

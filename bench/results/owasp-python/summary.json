@@ -1,0 +1,154 @@
+{
+  "benchmark": {
+    "cases_scored": 400,
+    "cases_total": 1230,
+    "commit": "0651ecf20d3aa53f6b763913419e71223ce5b639",
+    "dir": "/private/tmp/claude-501/s/612267733730/scratchpad/ext/OWASP-BenchmarkPython",
+    "expected_commit": "0651ecf20d3aa53f6b763913419e71223ce5b639",
+    "expected_results": "expectedresults-0.1.csv",
+    "limit": null,
+    "url": "https://github.com/AppSec-Tool-Benchmarking/OWASP-BenchmarkPython"
+  },
+  "blockers": [],
+  "categories": [
+    {
+      "cases": 20,
+      "category": "cmdi",
+      "cwe": "CWE-78",
+      "fn": 7,
+      "fp": 1,
+      "fpr": 0.14285714285714285,
+      "score": 0.3186813186813187,
+      "tn": 6,
+      "tp": 6,
+      "tpr": 0.46153846153846156
+    },
+    {
+      "cases": 16,
+      "category": "sqli",
+      "cwe": "CWE-89",
+      "fn": 3,
+      "fp": 0,
+      "fpr": 0.0,
+      "score": 0.4,
+      "tn": 11,
+      "tp": 2,
+      "tpr": 0.4
+    },
+    {
+      "cases": 168,
+      "category": "pathtraver",
+      "cwe": "CWE-22",
+      "fn": 35,
+      "fp": 20,
+      "fpr": 0.1941747572815534,
+      "score": 0.26736370425690814,
+      "tn": 83,
+      "tp": 30,
+      "tpr": 0.46153846153846156
+    },
+    {
+      "cases": 89,
+      "category": "xss",
+      "cwe": "CWE-79",
+      "fn": 31,
+      "fp": 0,
+      "fpr": 0.0,
+      "score": 0.0,
+      "tn": 58,
+      "tp": 0,
+      "tpr": 0.0
+    },
+    {
+      "cases": 53,
+      "category": "codeinj",
+      "cwe": "CWE-94",
+      "fn": 11,
+      "fp": 10,
+      "fpr": 0.30303030303030304,
+      "score": 0.14696969696969697,
+      "tn": 23,
+      "tp": 9,
+      "tpr": 0.45
+    },
+    {
+      "cases": 54,
+      "category": "deserialization",
+      "cwe": "CWE-502",
+      "fn": 8,
+      "fp": 3,
+      "fpr": 0.08333333333333333,
+      "score": 0.47222222222222227,
+      "tn": 33,
+      "tp": 10,
+      "tpr": 0.5555555555555556
+    }
+  ],
+  "date": "2026-12-05T15:53:53Z",
+  "not_modeled": [
+    {
+      "cases": 151,
+      "category": "hash"
+    },
+    {
+      "cases": 29,
+      "category": "ldapi"
+    },
+    {
+      "cases": 34,
+      "category": "redirect"
+    },
+    {
+      "cases": 39,
+      "category": "securecookie"
+    },
+    {
+      "cases": 37,
+      "category": "trustbound"
+    },
+    {
+      "cases": 326,
+      "category": "weakrand"
+    },
+    {
+      "cases": 186,
+      "category": "xpathi"
+    },
+    {
+      "cases": 28,
+      "category": "xxe"
+    }
+  ],
+  "overall": {
+    "fn": 95,
+    "fp": 34,
+    "fpr": 0.13709677419354838,
+    "score": 0.23790322580645162,
+    "tn": 214,
+    "tp": 57,
+    "tpr": 0.375
+  },
+  "runtimes": {
+    "sync_seconds": 0.884,
+    "taint_seconds": 17.158,
+    "total_seconds": 18.502
+  },
+  "schema": "owasp-python-bench-v1",
+  "slicer": {
+    "git_sha": "4b3993966407cadff46c95f595f620ce239e5ee0",
+    "max_depth": 16,
+    "max_paths": 1000000,
+    "skip_unparseable": true,
+    "spec": "python (default)",
+    "version": "0.3.20"
+  },
+  "totals": {
+    "cases_with_opaque_functions": 400,
+    "cross_category_findings": 0,
+    "findings": 91,
+    "functions_analyzed": 3707,
+    "opaque_functions": 1353,
+    "truncated_findings": 0,
+    "unattributed_findings": 0
+  }
+}
