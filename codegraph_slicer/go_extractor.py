@@ -74,12 +74,12 @@ def _nearest_go_module_dir(directory: str, go_modules: dict[str, str]) -> str | 
 def go_module_name(
     path: str,
     go_modules: dict[str, str] | str | None = None,
-    source_root: str = "",
 ) -> str:
     # A bare string is the legacy single-module form.
     modules = {"": go_modules} if isinstance(go_modules, str) else (go_modules or {})
-    rel = path.removeprefix(source_root)
-    directory = PurePosixPath(rel).parent.as_posix()
+    # go.mod keys are repo-root-relative, so the path must be too. Never strip a
+    # Python source_root here: Go module ids must not depend on the Python layout.
+    directory = PurePosixPath(path).parent.as_posix()
     if directory == ".":
         directory = ""
     base = _nearest_go_module_dir(directory, modules)
@@ -89,7 +89,7 @@ def go_module_name(
         return f"{module}/{sub}" if sub else module
     # Without go.mod, keep distinct directories apart: x/util and y/util must
     # not both collapse to the parent directory name "util".
-    return directory or PurePosixPath(rel).stem
+    return directory or PurePosixPath(path).stem
 
 
 _GO_STRING_LITERALS = {"interpreted_string_literal", "raw_string_literal"}
@@ -1001,7 +1001,7 @@ def extract_go_file(
     if go_modules is None:
         go_modules = {"": go_module} if go_module else {}
     text, data, root = parse_tree(source, path, "go")
-    module = go_module_name(path, go_modules, source_root)
+    module = go_module_name(path, go_modules)
     lines = split_source_lines(text)
     imports, edges = _collect_go_imports(data, root, module, go_modules)
     func_returns, method_returns = _go_function_metadata(data, root)

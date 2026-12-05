@@ -684,6 +684,26 @@ func H() int { return util.Help() }
     assert ("example.com/svc/api:H", "example.com/svc/util:Help") in calls
 
 
+def test_go_nested_go_mod_under_python_src_layout(tmp_path):
+    root = tmp_path / "mixed"
+    _write(
+        root,
+        {
+            "src/pkg/__init__.py": "",
+            "src/svc/go.mod": "module ex.com/svc\n\ngo 1.22\n",
+            "src/svc/a.go": "package svc\n\nfunc A() int { return 1 }\n",
+        },
+    )
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        modules = {
+            row["path"]: row["module"]
+            for row in store.rows("SELECT path, module FROM files")
+        }
+
+    assert modules["src/svc/a.go"] == "ex.com/svc"
+
+
 def test_go_nested_module_under_root_module(tmp_path):
     root = tmp_path / "rooted"
     _write(
