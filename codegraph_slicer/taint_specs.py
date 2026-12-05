@@ -128,6 +128,127 @@ DEFAULT_PYTHON_SPEC = {
     ],
 }
 
+# TypeScript and JavaScript share one specification: both are parsed with the
+# same tree-sitter grammars, and the analyzer is receiver-agnostic where the
+# language makes precise resolution impossible.
+DEFAULT_TYPESCRIPT_SPEC = {
+    "language": "typescript",
+    "sources": [
+        {"id": "express.req.query", "patterns": [
+            "req.query", "request.query", "ctx.request.query",
+        ]},
+        {"id": "express.req.body", "patterns": [
+            "req.body", "request.body", "ctx.request.body",
+        ]},
+        {"id": "express.req.params", "patterns": [
+            "req.params", "request.params", "ctx.request.params",
+        ]},
+        {"id": "express.req.headers", "patterns": [
+            "req.headers", "request.headers", "ctx.request.headers",
+        ]},
+        {"id": "express.req.cookies", "patterns": [
+            "req.cookies", "request.cookies", "ctx.request.cookies",
+        ]},
+        {"id": "node.process.argv", "patterns": ["process.argv"]},
+        {"id": "next.request.searchParams", "patterns": [
+            "request.nextUrl.searchParams", "req.nextUrl.searchParams",
+            "searchParams",
+        ]},
+        {"id": "next.request.json", "patterns": ["request.json", "req.json"]},
+        {"id": "browser.location", "patterns": [
+            "location.search", "location.hash",
+            "window.location.search", "window.location.hash",
+        ]},
+        {"id": "browser.document.cookie", "patterns": ["document.cookie"]},
+    ],
+    "sinks": [
+        {
+            "id": "child_process.exec",
+            "patterns": ["exec", "execSync"],
+            "cwe": "CWE-78",
+            "arg_index": 0,
+        },
+        {
+            "id": "child_process.spawn",
+            "patterns": ["spawn", "spawnSync", "execFile", "execFileSync"],
+            "cwe": "CWE-78",
+            "arg_index": 0,
+            "require_object_property_truthy": "shell",
+        },
+        {
+            "id": "dynamic-code",
+            "patterns": ["eval", "Function", "vm.runInNewContext",
+                         "vm.runInThisContext"],
+            "cwe": "CWE-95",
+            "arg_index": 0,
+        },
+        {
+            "id": "timer-string-code",
+            "patterns": ["setTimeout", "setInterval"],
+            "cwe": "CWE-95",
+            "arg_index": 0,
+            "require_nonconstant_arg": 0,
+        },
+        {
+            "id": "sql.execute",
+            "patterns": ["query", "execute", "raw", "$queryRawUnsafe",
+                         "$executeRawUnsafe"],
+            "match": "method",
+            "cwe": "CWE-89",
+            "arg_index": 0,
+        },
+        {
+            "id": "path.fs",
+            "patterns": ["readFile", "readFileSync", "createReadStream",
+                         "writeFile", "writeFileSync", "appendFile",
+                         "appendFileSync", "sendFile"],
+            "match": "method",
+            "cwe": "CWE-22",
+            "arg_index": 0,
+        },
+        {
+            "id": "outbound-request",
+            "patterns": ["fetch", "got", "axios.get", "axios.post",
+                         "axios.put", "axios.delete", "axios.request",
+                         "http.get", "http.request", "https.get",
+                         "https.request"],
+            "cwe": "CWE-918",
+            "arg_index": 0,
+        },
+        {
+            "id": "response-write",
+            "patterns": ["send", "write", "document.write"],
+            "match": "method",
+            "cwe": "CWE-79",
+            "arg_index": 0,
+        },
+        {
+            "id": "dom-html-property",
+            "patterns": ["innerHTML", "outerHTML", "dangerouslySetInnerHTML"],
+            "match": "property",
+            "cwe": "CWE-79",
+            "all_args": True,
+        },
+        {
+            "id": "deserialize",
+            "patterns": ["unserialize", "yaml.load"],
+            "cwe": "CWE-502",
+            "arg_index": 0,
+        },
+    ],
+    "sanitizers": [
+        {"id": "parseInt", "patterns": ["parseInt"]},
+        {"id": "parseFloat", "patterns": ["parseFloat"]},
+        {"id": "Number", "patterns": ["Number"]},
+        {"id": "encodeURIComponent", "patterns": ["encodeURIComponent"]},
+        {"id": "path.basename", "patterns": ["path.basename", "basename"]},
+        {"id": "escape-html", "patterns": ["escape"]},
+        {"id": "validator.escape", "patterns": ["validator.escape"]},
+        {"id": "shell-quote", "patterns": ["quote"]},
+        {"id": "DOMPurify", "patterns": ["DOMPurify.sanitize"]},
+    ],
+}
+
 _SPEC_KEYS = ("sources", "sinks", "sanitizers")
 
 
@@ -146,10 +267,13 @@ class SpecEntry:
     arg_index: int | None = None
     arg_name: str | None = None
     # ``name`` matches a full dotted call chain (module functions); ``method``
-    # matches the final attribute name regardless of receiver.
+    # matches the final attribute name regardless of receiver; ``property``
+    # matches an assignment target or object-literal key (TypeScript/JS DOM
+    # sinks such as ``innerHTML``).
     match: str = "name"
     all_args: bool = False
     require_kwarg_truthy: str | None = None
+    require_object_property_truthy: str | None = None
     require_nonconstant_arg: int | None = None
     require_safe_loader: bool = False
     parametrized_safe: bool = False
@@ -167,9 +291,10 @@ def _match_mode(value, entry_id):
     """Validate a sink ``match`` mode, defaulting to dotted-name matching."""
     if value is None:
         return "name"
-    if value not in ("name", "method"):
+    if value not in ("name", "method", "property"):
         raise TaintSpecError(
-            f"taint spec 'match' for {entry_id!r} must be 'name' or 'method'"
+            f"taint spec 'match' for {entry_id!r} must be "
+            "'name', 'method', or 'property'"
         )
     return value
 
@@ -220,6 +345,9 @@ def _spec_from_mapping(mapping):
                 match=_match_mode(entry.get("match", "name"), entry_id),
                 all_args=bool(entry.get("all_args", False)),
                 require_kwarg_truthy=entry.get("require_kwarg_truthy"),
+                require_object_property_truthy=_arg_alias(
+                    entry.get("require_object_property_truthy"), entry_id,
+                ),
                 require_nonconstant_arg=entry.get("require_nonconstant_arg"),
                 require_safe_loader=bool(entry.get("require_safe_loader", False)),
                 parametrized_safe=bool(entry.get("parametrized_safe", False)),
@@ -252,17 +380,30 @@ def merge_spec(base, custom):
     )
 
 
+_DEFAULT_SPECS = {
+    "python": DEFAULT_PYTHON_SPEC,
+    "typescript": DEFAULT_TYPESCRIPT_SPEC,
+    "javascript": {**DEFAULT_TYPESCRIPT_SPEC, "language": "javascript"},
+}
+
+
 def default_spec(language="python"):
-    if language != "python":
+    """The built-in spec for ``language``, or an empty spec when unknown."""
+    mapping = _DEFAULT_SPECS.get(language)
+    if mapping is None:
         return TaintSpec(language=language, sources=(), sinks=(), sanitizers=())
-    return _spec_from_mapping(DEFAULT_PYTHON_SPEC)
+    return _spec_from_mapping(mapping)
+
+
+def spec_language_names():
+    """Languages with a built-in default specification."""
+    return tuple(_DEFAULT_SPECS)
 
 
 def load_spec(path):
-    """Load and merge ``path`` over the built-in Python specification."""
-    base = default_spec("python")
+    """Load ``path`` and merge it over the built-in spec for its ``language``."""
     if path is None:
-        return base
+        return default_spec("python")
     try:
         with open(path, encoding="utf-8") as handle:
             custom = json.load(handle)
@@ -270,4 +411,5 @@ def load_spec(path):
         raise TaintSpecError(f"cannot read taint spec {path}: {error}") from error
     except json.JSONDecodeError as error:
         raise TaintSpecError(f"invalid taint spec JSON in {path}: {error}") from error
-    return merge_spec(base, _spec_from_mapping(custom))
+    typed = _spec_from_mapping(custom)
+    return merge_spec(default_spec(typed.language), typed)
