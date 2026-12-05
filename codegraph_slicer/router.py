@@ -242,9 +242,13 @@ def extract_prompt_signals(prompt: str) -> PromptSignals:
     dedup_idents = list(dict.fromkeys(idents))[:32]
     broad = len(BROAD_VERBS_RE.findall(prompt))
     constraints = len(CONSTRAINT_RE.findall(prompt))
-    words = tuple(
-        dict.fromkeys(w.lower() for w in PROMPT_WORD_RE.findall(prompt) if w.lower() not in STOPWORDS)
-    )[:24]
+    # Most frequent words first (ties keep prompt order): a long spec's preamble must not crowd out its subject.
+    word_counts: dict[str, int] = {}
+    for w in PROMPT_WORD_RE.findall(prompt):
+        low = w.lower()
+        if low not in STOPWORDS:
+            word_counts[low] = word_counts.get(low, 0) + 1
+    words = tuple(sorted(word_counts, key=lambda w: -word_counts[w])[:24])
     return PromptSignals(paths, qual_matches, dedup_idents, broad, constraints, words)
 
 
