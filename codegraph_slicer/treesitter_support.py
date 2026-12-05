@@ -1,7 +1,7 @@
 """Shared Tree-sitter parsing and AST utilities for Java and TypeScript."""
 
-from functools import lru_cache
 import os
+import threading
 import re
 from pathlib import Path
 import pwd
@@ -56,8 +56,26 @@ def _bundled_wheel_parser(grammar: str):
     return None
 
 
-@lru_cache(maxsize=None)
+_thread_parsers = threading.local()
+
+
 def parser_for(grammar: str):
+    """Return this thread's parser for `grammar`.
+
+    A tree-sitter Parser is not thread-safe: two threads parsing with one
+    instance raise "the parser is already in use". Servers that parse on
+    several threads need one parser per thread.
+    """
+    cache = getattr(_thread_parsers, "by_grammar", None)
+    if cache is None:
+        cache = _thread_parsers.by_grammar = {}
+    parser = cache.get(grammar)
+    if parser is None:
+        parser = cache[grammar] = _new_parser(grammar)
+    return parser
+
+
+def _new_parser(grammar: str):
     bundled = _bundled_wheel_parser(grammar)
     if bundled is not None:
         return bundled
