@@ -336,6 +336,7 @@ markdown, xml and hybrid). It is omitted when there is nothing to report.
 | `overloads` | `{included, others}`: Java overload siblings (`name#N`) of an included symbol |
 | `anchor_fallbacks` | `{anchor, resolved, reason}`: a `path:line` anchor resolved to a module or a span over 200 lines |
 | `budget.dropped` | symbols cut by `--max-tokens` |
+| `budget.compacted` | fields whose `field_readers` list was cut to reader ids (the section is held to ~25% of `--max-tokens` when callers or callees would not fit); slice the field for read sites |
 | `next` | up to 3 anchors to slice next |
 | `more` | counts of list entries trimmed to fit |
 
