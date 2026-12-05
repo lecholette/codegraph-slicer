@@ -41,7 +41,11 @@ class _NoDBStore:
 
 
 def test_version_and_scale_guard_helpers() -> None:
-    assert __version__ == "0.3.19"
+    import tomllib
+    from pathlib import Path
+
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    assert __version__ == tomllib.loads(pyproject.read_text())["project"]["version"]
     assert parse_tsconfig_paths(b"not-json") == {}
     assert parse_tsconfig_paths(b"[]") == {}
     assert parse_tsconfig_paths(b'{"compilerOptions": {"baseUrl": "src", "paths": {"@/*": ["app/*"]}}}') == {"@/*": "src/app/*"}
