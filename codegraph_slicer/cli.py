@@ -1124,8 +1124,9 @@ def main(argv=None):
         help="track interprocedural taint from sources to sinks",
         description=(
             "Compose function-local taint summaries along resolved CALLS edges to\n"
-            "report source-to-sink paths. Sources, sinks, and sanitizers come from\n"
-            "the built-in Python specification or from --spec JSON. This is static\n"
+            "report source-to-sink paths in Python, TypeScript, or JavaScript.\n"
+            "Sources, sinks, and sanitizers come from a built-in language spec\n"
+            "(python, typescript, javascript) or from --spec JSON. This is static\n"
             "approximation: there is no points-to analysis, heap and fields are\n"
             "approximated, and decorators are transparent."
         ),
@@ -1137,7 +1138,7 @@ def main(argv=None):
     )
     taint.add_argument("--db", "--database", dest="db", required=True, help="existing indexed SQLite snapshot, opened read-only")
     taint.add_argument("--snapshot", action="store_true", help="explicitly query cached historical bytes without checking source freshness")
-    taint.add_argument("--spec", default=None, help="JSON taint specification extending the built-in Python spec")
+    taint.add_argument("--spec", default=None, help="built-in spec name (python, typescript, javascript) or a JSON taint specification merged over that language's defaults")
     taint.add_argument("--from", dest="from_anchor", default=None, help="only findings whose source lies in this anchor")
     taint.add_argument("--sink-cwe", default=None, help="only report findings for this CWE (for example CWE-78)")
     taint.add_argument("--max-depth", type=int, default=4, help="maximum interprocedural hops (default: 4)")
