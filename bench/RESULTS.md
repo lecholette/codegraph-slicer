@@ -61,5 +61,9 @@ function names: 14/21 baseline, 16/21 after the fixes; misses are stored XSS (3)
 `request.COOKIES` source, and one handler with a nested class. Two extra findings
 (`server_logs`, `product_filter`) look like real, unlabeled injections.
 
-OWASP Juice Shop (TS) server code: 0 findings. Every route is a factory returning an arrow handler,
-some destructure the request (`({ params, query }) =>`), which is gap 2 above.
+OWASP Juice Shop (TS, MIT, @ bbcf269) server code (`routes/ lib/ server.ts models/`): 0 findings at
+first, because every route is a factory returning an arrow handler and some destructure the request
+(`({ params, query }) =>`). After the closure/destructuring fix on this branch: 13 findings, including
+both `vuln-code-snippet vuln-line` SQLi lines (`login.ts:34`, `search.ts:23`), the SSRF in
+`profileImageUrlUpload.ts`, the `eval` in `userProfile.ts`, and 3 of 4 `res.sendFile` file servers.
+The closure fix is in the taint analyzer only; the slicer's symbol index still lacks callbacks (gap 2).
