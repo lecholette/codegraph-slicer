@@ -136,8 +136,11 @@ def test_opaque_function_reports_diagnostic_and_propagates_conservatively(tmp_pa
 import subprocess
 
 
+COUNTER = 0
+
+
 def opaque(value):
-    import os
+    global COUNTER
     return value
 
 
@@ -417,3 +420,31 @@ def route():
     findings = json.loads(capsys.readouterr().out)["findings"]
     assert [finding["cwe"] for finding in findings] == ["CWE-999"]
     assert findings[0]["sink"]["call"] == "danger.sink"
+
+
+def test_function_local_imports_do_not_make_handlers_opaque(tmp_path):
+    report = _query(tmp_path, """from flask import request
+
+
+def handler():
+    import json
+    import subprocess
+    from os import path as _p
+    data = json.loads(request.args.get("payload"))
+    subprocess.run(data, shell=True)
+""").to_dict()
+    assert report["diagnostics"]["opaque_functions"] == []
+    assert [finding["cwe"] for finding in report["findings"]] == ["CWE-78"]
+
+
+def test_unresolved_method_on_tainted_receiver_propagates(tmp_path):
+    report = _query(tmp_path, """from flask import request
+import subprocess
+
+
+def handler():
+    data = request.get_json()
+    cmd = data.get("cmd").strip()
+    subprocess.run(cmd, shell=True)
+""").to_dict()
+    assert [finding["cwe"] for finding in report["findings"]] == ["CWE-78"]
