@@ -2304,6 +2304,37 @@ def _compact_field_readers_for_budget(sections, result_fn, required, max_tokens)
     return result_fn() if changed else required
 
 
+# Field readers answer "who depends on this state"; callers and callees answer "how is this
+# used and what does it touch", which a fix needs first. Full reader groups carry a
+# ``file:line :: signature`` line per read, so a class with a hot field (GraphStore.db: ~200
+# reads) can take most of the budget as required content and leave callers/callees nothing.
+# Above this share of max_tokens, the largest groups are compacted to reader ids (still
+# sliceable anchors) until the section fits the share; smaller groups keep full text.
+# At 8,000 tokens that leaves ~5,500 for callers/callees after target, types and the
+# coverage reserve, while a typical class's readers (a few fields, tens of reads) stays full.
+_FIELD_READERS_BUDGET_SHARE = 0.25
+
+
+def _cap_field_readers_share(sections, result_fn, required, max_tokens, has_optional):
+    """Compact the largest field-reader groups so the section fits its budget share."""
+    entries = sections.get("field_readers", [])
+    if not has_optional or not entries:
+        return required
+    cap = int(max_tokens * _FIELD_READERS_BUDGET_SHARE)
+    total = sum(tokens_for_length(len(e["text"])) for e in entries)
+    changed = False
+    for entry in sorted(entries, key=lambda e: (-len(e["text"]), e["symbol"])):
+        if total <= cap:
+            break
+        compact = _compact_field_reader_text(entry["text"])
+        if compact == entry["text"]:
+            continue
+        total -= tokens_for_length(len(entry["text"])) - tokens_for_length(len(compact))
+        entry["text"] = compact
+        changed = True
+    return result_fn() if changed else required
+
+
 def _drop_field_readers_for_budget(sections, result_fn, required, max_tokens):
     """Last resort: drop whole reader groups only after compaction cannot fit."""
     entries = sorted(
@@ -2639,6 +2670,7 @@ def _slice_context_in_snapshot(
         _implementor_entries(store, chosen),
         _field_reader_entries(store, chosen),
     )
+    full_reader_text = {e["symbol"]: e["text"] for e in sections.get("field_readers", [])}
 
     def _is_enclosed_by_chosen(cand_row) -> bool:
         if f"{cand_row['module']}:" in chosen:
@@ -2863,6 +2895,11 @@ def _slice_context_in_snapshot(
             callees=callees,
             types=types,
             call_seeds=anchor_call_seeds,
+            compacted_readers=[
+                e["symbol"]
+                for e in payload["sections"].get("field_readers", [])
+                if e["text"] != full_reader_text.get(e["symbol"], e["text"])
+            ],
         )
         if record.is_empty():
             return payload
@@ -2909,7 +2946,9 @@ def _slice_context_in_snapshot(
         totals[name] > 0 for name in ("upstream_callers", "downstream_dependencies")
     ):
         omitted_detail_limit = 2
-    required = result()
+    required = _cap_field_readers_share(
+        sections, result, result(), max_tokens, bool(callers or callees)
+    )
     if coverage_reserve and required["tokens"] > (
         int(max_tokens * 0.72)
         if len(chosen) > 1 and (callers or callees) and max_tokens >= 2000
