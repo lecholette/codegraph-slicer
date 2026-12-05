@@ -649,3 +649,151 @@ type Far struct{ N int }
         entry["symbol"] for entry in result["sections"].get("types_and_schemas", [])
     }
     assert "example.com/m/p:Far" not in seeded
+
+
+def test_go_nested_go_mod_without_root_module(tmp_path):
+    root = tmp_path / "nested"
+    _write(
+        root,
+        {
+            "svc/go.mod": "module example.com/svc\n\ngo 1.22\n",
+            "svc/util/u.go": """package util
+
+func Help() int { return 1 }
+""",
+            "svc/api/h.go": """package api
+
+import "example.com/svc/util"
+
+func H() int { return util.Help() }
+""",
+        },
+    )
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        modules = {
+            row["path"]: row["module"]
+            for row in store.rows("SELECT path, module FROM files")
+        }
+        imports = _edge_set(store, "IMPORTS")
+        calls = _edge_set(store, "CALLS")
+
+    assert modules["svc/util/u.go"] == "example.com/svc/util"
+    assert modules["svc/api/h.go"] == "example.com/svc/api"
+    assert ("example.com/svc/api:", "example.com/svc/util:") in imports
+    assert ("example.com/svc/api:H", "example.com/svc/util:Help") in calls
+
+
+def test_go_nested_module_under_root_module(tmp_path):
+    root = tmp_path / "rooted"
+    _write(
+        root,
+        {
+            "go.mod": "module example.com/root\n\ngo 1.22\n",
+            "tools/go.mod": "module example.com/tools\n\ngo 1.22\n",
+            "tools/x/x.go": "package x\n\nfunc X() int { return 1 }\n",
+            "app/a.go": "package app\n\nfunc A() int { return 2 }\n",
+        },
+    )
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        modules = {
+            row["path"]: row["module"]
+            for row in store.rows("SELECT path, module FROM files")
+        }
+
+    assert modules["tools/x/x.go"] == "example.com/tools/x"
+    assert modules["app/a.go"] == "example.com/root/app"
+
+
+def test_go_nested_module_cross_module_edges_in_both_directions(tmp_path):
+    root = tmp_path / "bidirectional"
+    _write(
+        root,
+        {
+            "go.mod": "module example.com/root\n\ngo 1.22\n",
+            "core/core.go": "package core\n\nfunc Run() int { return 1 }\n",
+            "tools/go.mod": "module example.com/tools\n\ngo 1.22\n",
+            "tools/cli/cli.go": """package cli
+
+import "example.com/root/core"
+
+func Main() int { return core.Run() }
+""",
+            "app/app.go": """package app
+
+import "example.com/tools/cli"
+
+func Start() int { return cli.Main() }
+""",
+        },
+    )
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        imports = _edge_set(store, "IMPORTS")
+        calls = _edge_set(store, "CALLS")
+
+    assert ("example.com/tools/cli:", "example.com/root/core:") in imports
+    assert ("example.com/root/app:", "example.com/tools/cli:") in imports
+    assert (
+        "example.com/tools/cli:Main",
+        "example.com/root/core:Run",
+    ) in calls
+    assert (
+        "example.com/root/app:Start",
+        "example.com/tools/cli:Main",
+    ) in calls
+
+
+def test_go_revision_sync_reads_nested_go_mod_from_tree(tmp_path):
+    root = tmp_path / "repo"
+    _write(
+        root,
+        {
+            "svc/go.mod": "module example.com/svc\n\ngo 1.22\n",
+            "svc/api/h.go": "package api\n\nfunc H() int { return 1 }\n",
+        },
+    )
+    git = _git_fixture(root, tmp_path)
+    git("add", "-A")
+    git("commit", "-qm", "fixture")
+    (root / "svc" / "go.mod").write_text(
+        "module example.com/worktree\n\ngo 1.22\n", encoding="utf-8"
+    )
+
+    with GraphStore(":memory:") as store:
+        store.sync_git_tree(root, "HEAD")
+        modules = {
+            row["path"]: row["module"]
+            for row in store.rows("SELECT path, module FROM files")
+        }
+
+    assert modules["svc/api/h.go"] == "example.com/svc/api"
+
+
+def test_go_nested_module_edit_invalidates_cached_ids(tmp_path):
+    root = tmp_path / "rename"
+    _write(
+        root,
+        {
+            "svc/go.mod": "module example.com/svc\n\ngo 1.22\n",
+            "svc/api/h.go": "package api\n\nfunc H() int { return 1 }\n",
+        },
+    )
+    with GraphStore(":memory:") as store:
+        store.sync_workspace(root)
+        before = {
+            row["path"]: row["module"]
+            for row in store.rows("SELECT path, module FROM files")
+        }
+        (root / "svc" / "go.mod").write_text(
+            "module example.com/renamed\n\ngo 1.22\n", encoding="utf-8"
+        )
+        store.sync_workspace(root)
+        after = {
+            row["path"]: row["module"]
+            for row in store.rows("SELECT path, module FROM files")
+        }
+
+    assert before["svc/api/h.go"] == "example.com/svc/api"
+    assert after["svc/api/h.go"] == "example.com/renamed/api"

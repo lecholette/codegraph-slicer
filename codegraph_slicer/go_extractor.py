@@ -49,21 +49,44 @@ def _skip_go_nested(node) -> bool:
     return node.type in _GO_FUNC_NODES
 
 
-def _go_in_repo(import_path: str, go_module: str) -> bool:
-    if not go_module:
+def _go_in_repo(import_path: str, go_modules: dict[str, str] | None) -> bool:
+    if not go_modules:
         # Without go.mod the best signal is Go's convention that standard-library
         # paths have no dot in their first segment.
         return "." in import_path.split("/", 1)[0]
-    return import_path == go_module or import_path.startswith(go_module + "/")
+    return any(
+        import_path == module or import_path.startswith(module + "/")
+        for module in go_modules.values()
+    )
 
 
-def go_module_name(path: str, go_module: str = "", source_root: str = "") -> str:
+def _nearest_go_module_dir(directory: str, go_modules: dict[str, str]) -> str | None:
+    """Deepest go.mod directory in ``go_modules`` at or above ``directory``."""
+    best: str | None = None
+    for base in go_modules:
+        if base and directory != base and not directory.startswith(base + "/"):
+            continue
+        if best is None or len(base) > len(best):
+            best = base
+    return best
+
+
+def go_module_name(
+    path: str,
+    go_modules: dict[str, str] | str | None = None,
+    source_root: str = "",
+) -> str:
+    # A bare string is the legacy single-module form.
+    modules = {"": go_modules} if isinstance(go_modules, str) else (go_modules or {})
     rel = path.removeprefix(source_root)
     directory = PurePosixPath(rel).parent.as_posix()
     if directory == ".":
         directory = ""
-    if go_module:
-        return f"{go_module}/{directory}" if directory else go_module
+    base = _nearest_go_module_dir(directory, modules)
+    if base is not None:
+        sub = directory[len(base):].lstrip("/") if base else directory
+        module = modules[base]
+        return f"{module}/{sub}" if sub else module
     # Without go.mod, keep distinct directories apart: x/util and y/util must
     # not both collapse to the parent directory name "util".
     return directory or PurePosixPath(rel).stem
@@ -153,14 +176,15 @@ def _go_base_name(data: bytes, node) -> str | None:
 
 
 def _go_resolve_type(
-    raw: str | None, module: str, imports: dict[str, str], go_module: str
+    raw: str | None, module: str, imports: dict[str, str],
+    go_modules: dict[str, str] | None,
 ) -> str | None:
     if not raw or raw in _GO_BUILTIN_TYPES:
         return None
     if "." in raw:
         pkg, name = raw.split(".", 1)
         import_path = imports.get(pkg)
-        if import_path and _go_in_repo(import_path, go_module):
+        if import_path and _go_in_repo(import_path, go_modules):
             return f"{import_path}:{name}"
         return None
     return f"{module}:{raw}"
@@ -171,7 +195,7 @@ class _GoContext:
         self,
         data: bytes,
         module: str,
-        go_module: str,
+        go_modules: dict[str, str] | None,
         imports: dict[str, str],
         type_field_maps: dict[str, dict[str, str]],
         type_names: set[str],
@@ -183,7 +207,7 @@ class _GoContext:
     ):
         self.data = data
         self.module = module
-        self.go_module = go_module
+        self.go_modules = go_modules
         self.imports = imports
         self.type_field_maps = type_field_maps
         self.type_names = type_names
@@ -194,7 +218,7 @@ class _GoContext:
         self.in_test = in_test
 
     def resolve(self, raw: str | None) -> str | None:
-        return _go_resolve_type(raw, self.module, self.imports, self.go_module)
+        return _go_resolve_type(raw, self.module, self.imports, self.go_modules)
 
     def field_map(self, raw: str | None) -> dict[str, str] | None:
         if not raw:
@@ -205,7 +229,7 @@ class _GoContext:
 
     def child(self, local_types: dict[str, str] | None = None) -> "_GoContext":
         return _GoContext(
-            self.data, self.module, self.go_module, self.imports,
+            self.data, self.module, self.go_modules, self.imports,
             self.type_field_maps, self.type_names, self.func_returns,
             self.method_returns,
             self.local_types if local_types is None else local_types,
@@ -440,7 +464,7 @@ def _go_decl_selector_call(function, ctx):
     if operand is None or field is None or operand.type != "identifier":
         return None
     import_path = ctx.imports.get(node_text(ctx.data, operand))
-    if import_path is None or not _go_in_repo(import_path, ctx.go_module):
+    if import_path is None or not _go_in_repo(import_path, ctx.go_modules):
         return None
     return f"__ret__{import_path}{MODULE_END}{node_text(ctx.data, field)}"
 
@@ -589,7 +613,7 @@ def _selector_call_target(operand, field, ctx) -> str | None:
     name = node_text(data, field)
     if operand.type == "identifier" and node_text(data, operand) in ctx.imports:
         import_path = ctx.imports[node_text(data, operand)]
-        if not _go_in_repo(import_path, ctx.go_module):
+        if not _go_in_repo(import_path, ctx.go_modules):
             return None
         return f"{import_path}{MODULE_END}{name}"
     operand_type = _go_expr_type(operand, ctx)
@@ -841,7 +865,7 @@ def _import_alias(data, spec, import_path) -> str:
     return import_path.rstrip("/").rsplit("/", 1)[-1]
 
 
-def _collect_go_imports(data, root, module, go_module):
+def _collect_go_imports(data, root, module, go_modules):
     imports: dict[str, str] = {}
     edges: list = []
     for top in root.children:
@@ -849,7 +873,7 @@ def _collect_go_imports(data, root, module, go_module):
             continue
         for spec in _specs_of(top, "import_spec", "import_spec_list"):
             import_path = _go_string_value(data, spec.child_by_field_name("path"))
-            if not import_path or not _go_in_repo(import_path, go_module):
+            if not import_path or not _go_in_repo(import_path, go_modules):
                 continue
             alias = _import_alias(data, spec, import_path)
             imports[alias] = import_path
@@ -939,9 +963,9 @@ def _emit_callable_uses(top, data, sid, ctx, edges) -> None:
         edges.append(Edge(sid, target, "RETURN_TYPE", 0))
 
 
-def _scan_callable_body(top, data, module, go_module, ctx, sid, receiver, edges) -> None:
+def _scan_callable_body(top, data, module, go_modules, ctx, sid, receiver, edges) -> None:
     local_ctx = _GoContext(
-        data, module, go_module, ctx.imports, ctx.type_field_maps, ctx.type_names,
+        data, module, go_modules, ctx.imports, ctx.type_field_maps, ctx.type_names,
         ctx.func_returns, ctx.method_returns, {}, {}, ctx.in_test,
     )
     if receiver is not None:
@@ -954,7 +978,7 @@ def _scan_callable_body(top, data, module, go_module, ctx, sid, receiver, edges)
     edges.extend(_go_read_edges(body, sid, local_ctx))
 
 
-def _visit_callable(top, data, module, go_module, ctx, symbols, edges, block_nodes, lines):
+def _visit_callable(top, data, module, go_modules, ctx, symbols, edges, block_nodes, lines):
     parts = _callable_parts(data, top, module)
     if parts is None:
         return
@@ -964,22 +988,28 @@ def _visit_callable(top, data, module, go_module, ctx, symbols, edges, block_nod
         block_nodes.append(body)
     _emit_callable_symbol(top, data, sid, kind, body, symbols, lines)
     _emit_callable_uses(top, data, sid, ctx, edges)
-    _scan_callable_body(top, data, module, go_module, ctx, sid, receiver, edges)
+    _scan_callable_body(top, data, module, go_modules, ctx, sid, receiver, edges)
 
 
 def extract_go_file(
-    path: str, source: bytes, source_root: str = "", go_module: str = ""
+    path: str,
+    source: bytes,
+    source_root: str = "",
+    go_module: str = "",
+    go_modules: dict[str, str] | None = None,
 ) -> FileAnalysis:
+    if go_modules is None:
+        go_modules = {"": go_module} if go_module else {}
     text, data, root = parse_tree(source, path, "go")
-    module = go_module_name(path, go_module, source_root)
+    module = go_module_name(path, go_modules, source_root)
     lines = split_source_lines(text)
-    imports, edges = _collect_go_imports(data, root, module, go_module)
+    imports, edges = _collect_go_imports(data, root, module, go_modules)
     func_returns, method_returns = _go_function_metadata(data, root)
     type_symbols, type_field_maps, type_names = _go_type_symbols(
         data, root, module, lines
     )
     ctx = _GoContext(
-        data, module, go_module, imports, type_field_maps, type_names,
+        data, module, go_modules, imports, type_field_maps, type_names,
         func_returns, method_returns, {}, {}, is_test_path(path),
     )
     iface_symbols, iface_edges = _go_interface_symbols(data, root, module, ctx, lines)
@@ -990,7 +1020,7 @@ def extract_go_file(
     for top in root.children:
         if top.type in {"function_declaration", "method_declaration"}:
             _visit_callable(
-                top, data, module, go_module, ctx, callable_symbols, edges,
+                top, data, module, go_modules, ctx, callable_symbols, edges,
                 block_nodes, lines,
             )
     symbols = [
