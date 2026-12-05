@@ -22,11 +22,19 @@ from .taint_specs import (
     default_spec,
     load_spec,
     merge_spec,
+    spec_language_names,
 )
 
 SCHEMA = "python-interprocedural-taint-v1"
 MAX_ITERATIONS = 40
 MAX_INNER_PASSES = 20
+
+
+def _schema_for(language):
+    """Report schema id; Python keeps its historical value."""
+    if language == "python":
+        return SCHEMA
+    return f"{language}-interprocedural-taint-v1"
 
 
 @dataclass(frozen=True, order=True)
@@ -151,7 +159,7 @@ class TaintReport:
 
     def to_dict(self):
         return {
-            "schema": SCHEMA,
+            "schema": _schema_for(self.language),
             "language": self.language,
             "query": {
                 "from": self.query.from_anchor,
@@ -227,7 +235,19 @@ class _FunctionRecord:
     kind: str
     line: int
     source: str
-    fn: ast.FunctionDef | ast.AsyncFunctionDef | None
+    fn: object | None
+    # Parameter names in binding order, plus any ``**kwargs`` name. Python
+    # fills these from its AST; the TypeScript/JS loader fills them from
+    # tree-sitter so the shared summary fixed point stays language-neutral.
+    params: tuple[str, ...] = ()
+    kwarg: str | None = None
+    # Start lines of sibling function symbols. A per-language analyzer skips
+    # those subtrees so one function's body is summarized exactly once.
+    skip_lines: frozenset = frozenset()
+    # Per-language, file-wide context the analyzer needs beyond this record's
+    # own AST (the TypeScript/JS provider uses it for module-scope singletons,
+    # imports, and object-literal method summaries). Python leaves it empty.
+    module_context: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -236,6 +256,7 @@ class _StoreRecords:
     symbols: dict  # symbol_id -> (file, qualname, kind, line)
     call_targets: dict  # (source_id, line) -> tuple[target_id, ...]
     diagnostics: tuple[Diagnostic, ...]
+    opaque_reasons: dict = field(default_factory=dict)
 
 
 @lru_cache(maxsize=256)
@@ -956,6 +977,7 @@ def _load_records(store):
                 path, row["symbol_id"],
             ))
             continue
+        params, kwarg = _record_signature(fn)
         records.append(_FunctionRecord(
             symbol_id=row["symbol_id"],
             file=path,
@@ -965,6 +987,8 @@ def _load_records(store):
             line=row["start_line"],
             source=source,
             fn=fn,
+            params=params,
+            kwarg=kwarg,
         ))
     call_targets = {}
     for row in store.rows(
@@ -975,11 +999,13 @@ def _load_records(store):
         call_targets.setdefault(key, [])
         if row["target_id"] not in call_targets[key]:
             call_targets[key].append(row["target_id"])
+    opaque_reasons = _opaque_reasons(records, diagnostics)
     return _StoreRecords(
         functions=tuple(records),
         symbols=symbols,
         call_targets={key: tuple(value) for key, value in call_targets.items()},
         diagnostics=tuple(diagnostics),
+        opaque_reasons=opaque_reasons,
     )
 
 
@@ -1017,12 +1043,29 @@ def _function_params(fn):
     return tuple(names)
 
 
+def _record_signature(fn):
+    """``(params, kwargs_name)`` for a Python function AST."""
+    return _function_params(fn), (
+        fn.args.kwarg.arg if fn.args.kwarg is not None else None
+    )
+
+
+def _opaque_reasons(records, diagnostics):
+    """Validate each record with the flow engine and collect opaque reasons."""
+    reasons = {}
+    for record in records:
+        supported, reason = _check_supported(record, diagnostics)
+        if not supported:
+            reasons[record.symbol_id] = reason
+    return reasons
+
+
 def _summarize(records, opaque_reasons):
     summaries = {}
     for record in records:
         if not record.fn:
             continue
-        params = _function_params(record.fn)
+        params = record.params
         opaque = record.symbol_id in opaque_reasons
         flows = {}
         if opaque:
@@ -1061,13 +1104,12 @@ def _summary_signature(summaries):
     return "\x00".join(parts)
 
 
-def _run_fixed_point(records, spec, call_targets, symbols, opaque_reasons):
+def _run_fixed_point(records, spec, call_targets, symbols, opaque_reasons,
+                     analyzer_factory=None):
+    factory = analyzer_factory or _FunctionAnalyzer
     summaries = _summarize(records, opaque_reasons)
     param_names = {
-        record.symbol_id: (
-            _function_params(record.fn),
-            record.fn.args.kwarg.arg if record.fn.args.kwarg else None,
-        )
+        record.symbol_id: (record.params, record.kwarg)
         for record in records
         if record.fn is not None
     }
@@ -1084,7 +1126,7 @@ def _run_fixed_point(records, spec, call_targets, symbols, opaque_reasons):
             if existing.opaque:
                 next_summaries[record.symbol_id] = existing
                 continue
-            analyzer = _FunctionAnalyzer(
+            analyzer = factory(
                 spec, record, call_targets, callee_flows, symbols, param_names,
             )
             next_summaries[record.symbol_id] = FunctionSummary(
@@ -1163,8 +1205,12 @@ def _resolve_spec(spec):
     if isinstance(spec, TaintSpec):
         return spec
     if isinstance(spec, dict):
-        return merge_spec(default_spec("python"), _spec_from_mapping(spec))
-    return load_spec(str(spec))
+        language = spec.get("language", "python")
+        return merge_spec(default_spec(language), _spec_from_mapping(spec))
+    name = str(spec)
+    if name in spec_language_names():
+        return default_spec(name)
+    return load_spec(name)
 
 
 @dataclass(frozen=True)
@@ -1214,23 +1260,21 @@ def query_taint(store, *, spec=None, from_anchor=None, sink_cwe=None,
     )
 
 
-def _analyze_python(store, resolved_spec, *, from_anchor=None, sink_cwe=None,
-                    max_depth=4, max_paths=50):
+def _run_provider_analysis(store, resolved_spec, loader, analyzer_factory,
+                           *, from_anchor=None, sink_cwe=None,
+                           max_depth=4, max_paths=50):
+    """Shared report pipeline: load records, iterate summaries, select findings."""
     with store.read_snapshot():
         anchor_file = anchor_qualname = None
         if from_anchor is not None:
             row = _anchor(store, from_anchor)
             anchor_file, anchor_qualname = row["file_path"], row["qualname"]
-        records = _load_records(store)
+        records = loader(store)
         diagnostics = list(records.diagnostics)
-        opaque_reasons = {}
-        for record in records.functions:
-            supported, reason = _check_supported(record, diagnostics)
-            if not supported:
-                opaque_reasons[record.symbol_id] = reason
+        opaque_reasons = records.opaque_reasons
         summaries, iterations, capped = _run_fixed_point(
             records.functions, resolved_spec, records.call_targets,
-            records.symbols, opaque_reasons,
+            records.symbols, opaque_reasons, analyzer_factory,
         )
         query = TaintQuery(
             from_anchor=from_anchor,
@@ -1276,12 +1320,21 @@ def _analyze_python(store, resolved_spec, *, from_anchor=None, sink_cwe=None,
         )
 
 
+def _analyze_python(store, resolved_spec, *, from_anchor=None, sink_cwe=None,
+                    max_depth=4, max_paths=50):
+    return _run_provider_analysis(
+        store, resolved_spec, _load_records, _FunctionAnalyzer,
+        from_anchor=from_anchor, sink_cwe=sink_cwe,
+        max_depth=max_depth, max_paths=max_paths,
+    )
+
+
 def render_taint_markdown(report):
     """Render a compact, deterministic Markdown view of a taint report."""
     lines = [
         f"# Taint findings ({len(report.findings)})",
         "",
-        f"- schema: `{SCHEMA}`",
+        f"- schema: `{_schema_for(report.language)}`",
         f"- language: {report.language}",
         f"- functions analyzed: {report.stats.functions_analyzed}",
         f"- opaque functions: {report.stats.opaque_functions}",
@@ -1324,3 +1377,7 @@ def render_taint_markdown(report):
 
 
 register_taint_provider(TaintProvider("python", (".py",), _analyze_python))
+
+# Importing the TypeScript/JS provider registers its two languages. Kept at
+# the bottom so the shared names above are defined before that module imports.
+from . import taint_ts as _taint_ts  # noqa: E402,F401  # type: ignore

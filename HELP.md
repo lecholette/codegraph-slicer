@@ -667,11 +667,19 @@ codegraph-slicer taint --db DATABASE [--spec FILE.json] [--from ANCHOR]
 ```
 
 `taint` composes function-local taint summaries along resolved `CALLS` edges.
-Each function is first analyzed with the same validation rules as `flow`;
-functions the flow engine cannot model are reported under
-`diagnostics.opaque_functions` and treated as opaque pass-throughs rather than
-aborting the query. Summaries are iterated to a fixed point; if the bounded
-iteration cap is reached, the output records `diagnostics.iteration_cap`.
+Python functions are analyzed with the same validation rules as `flow`; TypeScript
+and JavaScript functions are analyzed over their tree-sitter AST. Functions the
+engine cannot model are reported under `diagnostics.opaque_functions` and treated
+as opaque pass-throughs rather than aborting the query. Summaries are iterated to
+a fixed point; if the bounded iteration cap is reached, the output records
+`diagnostics.iteration_cap`.
+
+`--spec` takes a JSON file, or the name of a built-in language spec: `python`
+(the default), `typescript`, or `javascript`. The two JS spec names share one
+provider and cover `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, and `.cjs`; the report's
+`schema` and `language` follow the selected spec
+(`<language>-interprocedural-taint-v1`). A database holding several languages is
+analyzed one provider at a time, so run `taint` once per language.
 
 Each finding contains `cwe`, source `{file,line,expr}`, sink
 `{file,line,call,arg}`, an ordered `steps` list (`source`, `assign`, `param`,
@@ -688,18 +696,38 @@ outbound request (CWE-918), and template (CWE-79) calls are sinks;
 `shlex.quote`, numeric casts, `os.path.basename`, `secure_filename`, HTML
 escapes, and `bleach.clean` are sanitizers. Sink entries may set
 `"match": "method"` (match the final method name regardless of receiver, as the
-SQL rules do for `.execute`/`.executemany`) and `"arg_name"` (also inspect a
-named keyword argument). A `--spec` JSON file with the same shape merges by
-entry `id`: same-id entries replace, new ids extend.
+SQL rules do for `.execute`/`.executemany`), `"match": "property"` (match an
+assignment target, object key, or JSX attribute such as `innerHTML`), and
+`"arg_name"` (also inspect a named keyword argument). A `--spec` JSON file with
+the same shape merges by entry `id`: same-id entries replace, new ids extend.
+
+The built-in `typescript`/`javascript` spec uses Express/Koa/Fastify request
+fields (`req.query`, `req.body`, `req.params`, `req.headers`, `req.cookies`),
+`process.argv`, Next.js `request.nextUrl.searchParams` and `await request.json()`,
+and browser `location.search`/`location.hash`/`document.cookie` as sources. Its
+sinks are `exec`/`execSync`, `spawn`/`execFile` gated on `shell: true` (CWE-78),
+`eval`, `new Function`, string-arg timers, and `vm.runInNewContext` (CWE-95),
+`.query`/`.execute`/`.raw`/`$queryRawUnsafe` on argument 0 (CWE-89), `fs` reads
+and writes plus `res.sendFile` (CWE-22), `fetch`, `axios.*`, `http(s)` requests,
+and `got` (CWE-918), `res.send`/`res.write`/`innerHTML`/`document.write`/
+`dangerouslySetInnerHTML` (CWE-79), and `unserialize`/`yaml.load` (CWE-502).
+`parseInt`, `parseFloat`, `Number`, `encodeURIComponent`, `path.basename`,
+`escape-html`, `validator.escape`, `shell-quote` `quote`, and
+`DOMPurify.sanitize` are sanitizers.
 
 Precision is unsound by design: no points-to or alias analysis, heap and object
 fields approximated by root name, flow-insensitive branch/loop merges, only
 statically resolved calls composing, dynamic dispatch unmodeled, decorators
 transparent, and unresolved calls assumed to pass arguments through unless the
 callee matches a sanitizer or sink. Method calls resolve from constructor
-receivers, constructor-assigned locals, and `self.`, with keyword arguments
-bound to parameters by name. Receiver-agnostic method sinks can flag unrelated
-objects that share a method name. Non-Python functions are skipped. Treat
+receivers, constructor-assigned locals, and `self.`/`this.`, with keyword
+arguments bound to parameters by name. Receiver-agnostic method sinks can flag
+unrelated objects that share a method name. Non-Python functions are skipped by
+the Python provider. TypeScript/JavaScript adds no type-based resolution:
+positional binding only (no keyword arguments), object fields approximately
+tainted whole, dynamic `require`/`import` opaque, and a top-level function with
+no indexed symbol (for example an `export default` arrow) analyzed inside its
+module's top-level summary with a `symbol-less-function` diagnostic. Treat
 findings as review leads, not proof.
 
 ### Go and Rust
