@@ -391,6 +391,7 @@ A slice is only useful if the model knows what it left out. Every `slice --db` r
 | `anchor_fallbacks` | Anchors that resolved much wider than asked, such as a line inside an anonymous JS callback resolving to the whole module |
 | `budget.dropped` | Symbols cut by `--max-tokens` |
 | `budget.compacted` | Fields whose `field_readers` list was cut to reader ids (kept to about a quarter of `--max-tokens` so callers and callees still fit); slice the field for read sites |
+| `budget.condensed` | Types shown only as their declaration line. Types two or more hops from the anchor are cut first when the types section passes about a quarter of `--max-tokens`; slice the type for its body |
 | `next` | Up to 3 ready-to-run anchors that extend the slice |
 
 It is capped at about 600 tokens inside `--max-tokens`, omitted when empty, and at budgets of 2000+ a small reservation keeps it present on slices that fill the budget. `--no-coverage` turns it off.

@@ -10,8 +10,9 @@ consuming model can decide whether to expand:
 * ``overloads`` -- Java/C# overload siblings left out of the slice.
 * ``anchor_fallbacks`` -- anchors that resolved to a module or a symbol far wider
   than the requested line.
-* ``budget`` -- symbols cut to satisfy ``--max-tokens`` (``dropped``), and fields whose
-  reader lists were shortened to reader ids (``compacted``; slice the field for read sites).
+* ``budget`` -- symbols cut to satisfy ``--max-tokens`` (``dropped``), fields whose
+  reader lists were shortened to reader ids (``compacted``; slice the field for read sites),
+  and types shown only as their declaration line (``condensed``; slice the type for its body).
 * ``next`` -- ready-to-run anchors that would extend the slice.
 
 The block is additive and budgeted: it is measured against the same
@@ -40,6 +41,7 @@ _OVERLOAD_OTHER_CAP = 6
 _FALLBACK_CAP = 3
 _DROPPED_CAP = 6
 _COMPACTED_CAP = 6
+_CONDENSED_CAP = 6
 _NEXT_CAP = 3
 _WIDE_SYMBOL_LINES = 200
 
@@ -93,6 +95,7 @@ class Coverage:
     fallbacks: tuple[_Fallback, ...] = ()
     dropped: tuple[str, ...] = ()
     compacted: tuple[str, ...] = ()
+    condensed: tuple[str, ...] = ()
     next_anchors: tuple[str, ...] = ()
     more: tuple[tuple[str, int], ...] = ()
 
@@ -105,6 +108,7 @@ class Coverage:
             or self.fallbacks
             or self.dropped
             or self.compacted
+            or self.condensed
             or self.next_anchors
         )
 
@@ -141,6 +145,8 @@ class Coverage:
             budget["dropped"] = list(self.dropped)
         if self.compacted:
             budget["compacted"] = list(self.compacted)
+        if self.condensed:
+            budget["condensed"] = list(self.condensed)
         if budget:
             block["budget"] = budget
         if self.next_anchors:
@@ -160,6 +166,7 @@ class Coverage:
             fallbacks=_fallbacks_from(block.get("anchor_fallbacks")),
             dropped=_dropped_from(block.get("budget")),
             compacted=tuple(str(s) for s in (block.get("budget") or {}).get("compacted") or ()),
+            condensed=tuple(str(s) for s in (block.get("budget") or {}).get("condensed") or ()),
             next_anchors=tuple(str(s) for s in block.get("next") or ()),
             more=_more_from(block.get("more")),
         )
@@ -495,12 +502,14 @@ def collect_coverage(
     call_seeds: set[str] | None = None,
     callee_levels: int = 1,
     compacted_readers: list[str] | None = None,
+    condensed_types: list[str] | None = None,
 ) -> Coverage:
     """Gather the untrimmed coverage record for a finished slice (all DB reads happen here).
 
     ``call_seeds`` are the symbols whose calls the slicer expanded for each anchor (the
     anchor itself, plus a class anchor's member methods). Defaults to the anchors.
     ``compacted_readers`` are field ids whose ``field_readers`` entry was cut to reader ids.
+    ``condensed_types`` are type ids shown only as their declaration line.
     """
     entry_text: dict[str, str] = {}
     for items in (sections or {}).values():
@@ -598,6 +607,7 @@ def collect_coverage(
         "anchor_fallbacks": fallbacks_omitted,
         "dropped": len(all_dropped) - len(dropped),
         "compacted": max(0, len(compacted_readers or ()) - _COMPACTED_CAP),
+        "condensed": max(0, len(condensed_types or ()) - _CONDENSED_CAP),
         "next": max(0, len(next_all) - _NEXT_CAP),
     }
     return Coverage(
@@ -608,6 +618,7 @@ def collect_coverage(
         fallbacks=fallbacks,
         dropped=dropped,
         compacted=tuple(sorted(compacted_readers or ())[:_COMPACTED_CAP]),
+        condensed=tuple(sorted(condensed_types or ())[:_CONDENSED_CAP]),
         next_anchors=tuple(next_all[:_NEXT_CAP]),
         more=tuple(sorted((key, count) for key, count in more.items() if count)),
     )
@@ -624,10 +635,11 @@ def _trim_step(coverage: Coverage) -> Coverage | None:
 
     Trims the least decision-relevant list first: ``dropped`` (also in ``omitted`` /
     ``retrieve_details``), then overload siblings, unresolved calls, frontier callees,
-    the short ``next`` and ``anchor_fallbacks`` lists, and last ``compacted`` field ids (a
-    few ids that say a reader list is lossy). ``more`` counts are in list units: frontier
-    callees, unresolved calls, overload siblings, fallbacks, dropped symbols, compacted
-    fields, next anchors.
+    the short ``next`` and ``anchor_fallbacks`` lists, then ``condensed`` type ids (their
+    signatures are in the slice), and last ``compacted`` field ids (a few ids that say a
+    reader list is lossy). ``more`` counts are in list units: frontier callees, unresolved
+    calls, overload siblings, fallbacks, dropped symbols, condensed types, compacted fields,
+    next anchors.
     """
     if coverage.dropped:
         return replace(
@@ -666,6 +678,12 @@ def _trim_step(coverage: Coverage) -> Coverage | None:
             coverage,
             fallbacks=coverage.fallbacks[:-1],
             more=_inc(coverage.more, "anchor_fallbacks"),
+        )
+    if coverage.condensed:
+        return replace(
+            coverage,
+            condensed=coverage.condensed[:-1],
+            more=_inc(coverage.more, "condensed"),
         )
     if coverage.compacted:
         return replace(
@@ -745,6 +763,11 @@ def _render_markdown(coverage: Coverage) -> str:
             "- Field readers shortened to reader ids (slice the field for read sites): "
             + ", ".join(f"`{sid}`" for sid in coverage.compacted)
         )
+    if coverage.condensed:
+        lines.append(
+            "- Types shown as signatures only (slice the type for its body): "
+            + ", ".join(f"`{sid}`" for sid in coverage.condensed)
+        )
     if coverage.next_anchors:
         lines.append(
             "- Next anchors: " + ", ".join(f"`{sid}`" for sid in coverage.next_anchors)
@@ -803,10 +826,14 @@ def _render_xml(coverage: Coverage, attr=None) -> list[str]:
             f"    <anchor_fallback anchor={_xml_attr(entry.anchor)} "
             f"resolved={_xml_attr(entry.resolved)} reason={_xml_attr(entry.reason)} />"
         )
-    if coverage.dropped or coverage.compacted:
+    if coverage.dropped or coverage.compacted or coverage.condensed:
         attrs = [
             f"{key}={_xml_attr(' '.join(values))}"
-            for key, values in (("dropped", coverage.dropped), ("compacted", coverage.compacted))
+            for key, values in (
+                ("dropped", coverage.dropped),
+                ("compacted", coverage.compacted),
+                ("condensed", coverage.condensed),
+            )
             if values
         ]
         lines.append(f"    <budget {' '.join(attrs)} />")
