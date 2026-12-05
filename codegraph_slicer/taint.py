@@ -519,7 +519,12 @@ class _FunctionAnalyzer:
             for origin, path in composed.items():
                 result[origin] = _merge_path(result.get(origin), path)
             return
-        for argument in [*node.args, *(keyword.value for keyword in node.keywords)]:
+        operands = [*node.args, *(keyword.value for keyword in node.keywords)]
+        if isinstance(node.func, ast.Attribute):
+            # Unresolved method on a tainted object (``data.get(k)``, ``s.strip()``,
+            # ``b.decode()``): the receiver flows to the result, like the arguments.
+            operands.insert(0, node.func.value)
+        for argument in operands:
             for origin, path in self._eval_expression(argument).items():
                 steps = path.steps + (Step(self.file, _line(argument), self.symbol, "arg"),)
                 candidate = FlowPath(steps, path.hops)
@@ -1009,10 +1014,35 @@ def _load_records(store):
     )
 
 
+def _without_local_imports(source):
+    """Replace import statements with ``pass``, keeping line numbers.
+
+    The taint analyzer treats a function-local ``import x`` as binding a clean
+    module name, but the intraprocedural flow engine used as the support gate
+    rejects Import/ImportFrom outright. Web handlers import inside the function
+    all the time, so blanking them here keeps those functions analyzable.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source
+    lines = source.splitlines(keepends=True)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            first = node.lineno - 1
+            line = lines[first]
+            indent = line[: len(line) - len(line.lstrip())]
+            if line.strip().startswith(("import ", "from ")) and ";" not in line:
+                lines[first] = f"{indent}pass\n"
+                for index in range(first + 1, node.end_lineno):
+                    lines[index] = "\n"
+    return "".join(lines)
+
+
 def _check_supported(record, diagnostics):
     """Return ``(supported, reason)`` using the existing flow engine's rules."""
     try:
-        analyze_flow(record.source, record.qualname, path=record.file)
+        analyze_flow(_without_local_imports(record.source), record.qualname, path=record.file)
     except UnsupportedFlowError as error:
         diagnostics.append(Diagnostic(
             "opaque-function", str(error), record.file, record.symbol_id,
