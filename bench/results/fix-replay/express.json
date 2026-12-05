@@ -3,9 +3,10 @@
     "repo": "express",
     "lang": "typescript",
     "commits_scored": 0,
-    "commits_skipped": 5,
+    "commits_skipped": 8,
     "mean_recall": null,
     "all_targets_found": 0,
+    "mean_recall_by_name": null,
     "median_slice_tokens": null,
     "max_tokens": 8000
   },
@@ -34,6 +35,21 @@
       "sha": "246f6f5aeebad1b9d6a0ea08cd96d3fe19f8f23c",
       "error": "no indexed source symbol in the diff",
       "subject": "fix: Remove `utils-merge` dependency - use spread syntax instead (#6091)"
+    },
+    {
+      "sha": "54271f69b511fea198471e6ff3400ab805d6b553",
+      "error": "no indexed source symbol in the diff",
+      "subject": "fix: don't render redirect values in anchor href"
+    },
+    {
+      "sha": "0b746953c4bd8e377123527db11f9cd866e39f94",
+      "error": "no indexed source symbol in the diff",
+      "subject": "Improved fix for open redirect allow list bypass"
+    },
+    {
+      "sha": "da4d763ff6ba9df6dbd8f1f0b1d05412dda934d5",
+      "error": "no indexed source symbol in the diff",
+      "subject": "Improved fix for open redirect allow list bypass"
     }
   ]
 }

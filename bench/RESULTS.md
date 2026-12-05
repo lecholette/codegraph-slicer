@@ -5,30 +5,45 @@ fixer the code that has to change, and little else. Security findings are one ki
 more specialized tool can sit on top of the slicer to hunt and fix those. These are first,
 small-sample numbers meant to find blind spots, not to rank against other tools.
 
-## 1. Fix context on real bug-fix commits (primary)
+## 1. Replay remediated issues (primary)
 
-`bench/fix_context.py`: for recent commits that change a test and source code with a fix-like
-subject, index the fixed revision, slice from the changed test (symbol, or `path:line` when the test
-lives in an anonymous `it()` callback), and score the share of source symbols the real fix changed
-that appear in the slice. Budget 8,000 tokens.
+`bench/fix_context.py` replays real fixes. For recent commits that change a test and source code
+with a fix-like subject: check out the commit before the fix, apply only the fix's test changes
+(the regression test, SWE-bench style), index that tree, slice from the new test, and score the
+share of pre-fix source symbols the real fix went on to change that the slice surfaces. Budget
+8,000 tokens; up to 8 commits per repo; anchors fall back to `path:line` when a test lives in an
+anonymous `it()`/`test()` callback; whole test classes are not used as anchors when a test method is.
 
-| repo | lang | commits scored | mean recall | all targets found | median slice tokens |
-| --- | --- | ---: | ---: | ---: | ---: |
-| codegraph-slicer | Python | 5 | 0.35 | 1 | 1,591 |
-| flask | Python | 6 | 0.00 | 0 | 432 |
-| axios | JS | 4 | 0.25 | 1 | 804 |
-| express | JS | 0 (5 skipped) | n/a | n/a | n/a |
+| repo | lang | scored | mean recall | recall by name | all targets found | median slice tokens |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| codegraph-slicer | Python | 8 | 0.44 | 0.44 | 2 | 1,591 |
+| flask | Python | 8 | 0.00 | 0.00 | 0 | 432 |
+| axios | JS | 5 (3 skipped) | 0.20 | 0.20 | 1 | 804 |
+| express | JS | 0 (8 skipped) | n/a | n/a | n/a | n/a |
+| ky | TS | 7 (1 skipped) | 0.00 | 0.00 | 0 | 2,668 |
+| gson | Java | 8 | 0.06 | 0.19 | 0 | 4,045 |
 
-What this exposed (discovery gaps, in order of impact):
-1. **Untyped receivers don't resolve.** Flask tests call `app.run(...)` where `app` is a pytest
-   fixture; the slice stops at the test. Needs fixture-to-return-type resolution and a ranked
-   name-based fallback for unresolved methods.
-2. **Anonymous callbacks aren't symbols.** JS tests (`it(() => ...)`), route factories that return
-   handlers, and promise callbacks have no symbol, so nothing can anchor on them or walk out of them.
-3. **Assigned methods aren't indexed.** Express defines `res.send = function send(body) {...}`; the
-   fix targets aren't symbols, so all 5 commits were unscorable.
+"Recall by name" ignores Java overload suffixes (`value#7` vs `value`). Raw rows: `results/fix-replay/`.
 
-Raw rows: `results/fix-context/*.json`.
+### Discovery gaps, with the evidence for each
+1. **One call level down, no deeper.** In `--db` mode the slice adds the anchor's direct callees
+   only; `--max-hops` applies to lazy `--root` mode. gson's BOM fix lives in `JsonReader.fillBuffer`,
+   two calls below the test; the slice is the same 7 symbols at any hop setting with a 30K budget
+   and 3.6K used. Fixes below a public entry point are out of reach in every language.
+2. **Receivers without a visible type don't resolve.** Every flask miss: tests call `app.run`,
+   `client.open`, `session_transaction` on pytest fixtures. Same shape in JS/TS: `axios.get` and
+   `ky.post` are calls on instances built by a factory (`const ky = createInstance()`), so they never
+   reach `Ky.#fetch` or `Axios.getUri`.
+3. **Anonymous callbacks aren't symbols.** JS/TS tests live in `it(() => ...)`/`test(async t => ...)`;
+   a `path:line` anchor inside one resolves to the whole module (ky `test/main.ts` is 3.7K lines),
+   so the slice starts from module imports instead of the test's calls.
+4. **Java overloads bind by name.** gson `JsonTreeWriter.value(Number)` (`value#7`) is reached as
+   the first `value` overload; argument types aren't used.
+5. **Dispatch through registries and interfaces.** gson's `TypeAdapters.URI`/`URL` are adapter
+   constants selected at run time through `Gson.getAdapter`; `TypeAdapter.read` calls resolve to the
+   abstract method, not `MapTypeAdapterFactory.Adapter.read`.
+6. **Assigned methods aren't indexed.** express defines `res.send = function send(body) {...}`, so
+   none of its fix targets are symbols and all 8 commits were unscorable (3 axios commits likewise).
 
 ## 2. Context fidelity for taint paths
 

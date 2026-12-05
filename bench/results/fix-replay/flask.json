@@ -2,10 +2,11 @@
   "summary": {
     "repo": "flask",
     "lang": "python",
-    "commits_scored": 6,
+    "commits_scored": 8,
     "commits_skipped": 0,
     "mean_recall": 0.0,
     "all_targets_found": 0,
+    "mean_recall_by_name": 0.0,
     "median_slice_tokens": 432,
     "max_tokens": 8000
   },
@@ -20,10 +21,11 @@
         "flask.app:Flask.default_config"
       ],
       "found": [],
+      "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
       "slice_tokens": 255,
-      "repo_tokens": 147149,
+      "repo_tokens": 147193,
       "subject": "fix dev"
     },
     {
@@ -35,10 +37,11 @@
         "flask.app:Flask.run"
       ],
       "found": [],
+      "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
       "slice_tokens": 478,
-      "repo_tokens": 147231,
+      "repo_tokens": 147205,
       "subject": "Fix IPv6 server name parsing"
     },
     {
@@ -51,10 +54,11 @@
         "flask.testing:FlaskClient.session_transaction"
       ],
       "found": [],
+      "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
       "slice_tokens": 281,
-      "repo_tokens": 147192,
+      "repo_tokens": 147187,
       "subject": "Fix IPv6 session transactions"
     },
     {
@@ -71,10 +75,11 @@
         "flask.sansio.app:App.add_url_rule"
       ],
       "found": [],
+      "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
       "slice_tokens": 2582,
-      "repo_tokens": 146645,
+      "repo_tokens": 146674,
       "subject": "fix provide_automatic_options override"
     },
     {
@@ -88,10 +93,11 @@
         "flask.testing:FlaskClient.open"
       ],
       "found": [],
+      "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
       "slice_tokens": 422,
-      "repo_tokens": 142970,
+      "repo_tokens": 142971,
       "subject": "push preserved contexts in correct order"
     },
     {
@@ -103,11 +109,47 @@
         "flask.sessions:SecureCookieSessionInterface.get_signing_serializer"
       ],
       "found": [],
+      "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
       "slice_tokens": 432,
-      "repo_tokens": 143095,
+      "repo_tokens": 143079,
       "subject": "secret key rotation: fix key list ordering"
+    },
+    {
+      "sha": "4995a775df21a206b529403bc30d71795a994fd4",
+      "anchors": [
+        "tests.test_basic:test_server_name_matching",
+        "tests.test_basic:test_server_name_matching.index",
+        "tests.test_blueprints:test_child_and_parent_subdomain",
+        "tests.test_blueprints:test_nesting_subdomains"
+      ],
+      "targets": [
+        "flask.app:Flask.create_url_adapter"
+      ],
+      "found": [],
+      "found_by_name": [],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 1216,
+      "repo_tokens": 142831,
+      "subject": "fix subdomain_matching=False behavior"
+    },
+    {
+      "sha": "1af8f95785b85d0937153ee63d504c0b51934d80",
+      "anchors": [
+        "tests.test_cli:test_run_exclude_patterns"
+      ],
+      "targets": [
+        "flask.cli:SeparatedPathType.convert"
+      ],
+      "found": [],
+      "found_by_name": [],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 291,
+      "repo_tokens": 139911,
+      "subject": "fix super call in list comprehension"
     }
   ]
 }

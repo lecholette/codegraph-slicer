@@ -1,0 +1,144 @@
+{
+  "summary": {
+    "repo": "ky",
+    "lang": "typescript",
+    "commits_scored": 7,
+    "commits_skipped": 1,
+    "mean_recall": 0.0,
+    "all_targets_found": 0,
+    "mean_recall_by_name": 0.0,
+    "median_slice_tokens": 2668,
+    "max_tokens": 8000
+  },
+  "rows": [
+    {
+      "sha": "d9ddb03b444cbb6c10601003ede9269f3885a665",
+      "error": "no indexed source symbol in the diff",
+      "subject": "Fix CI"
+    },
+    {
+      "sha": "d4ce7b12c5864a4af1427c573ce31a3c3d9a809b",
+      "anchors": [
+        "test/fetch.ts:3"
+      ],
+      "targets": [
+        "source.core.Ky:Ky.#setResponseRequest",
+        "source.core.Ky:Ky.create",
+        "source.types.ky:KyInstance",
+        "source.types.options:Options"
+      ],
+      "found": [],
+      "found_by_name": [],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 7292,
+      "repo_tokens": 225081,
+      "subject": "Fix docs"
+    },
+    {
+      "sha": "fa0eac4cee101ed15649f09c4cd7a58aedb0be6d",
+      "anchors": [
+        "test/headers.ts:307",
+        "test/main.ts:1959",
+        "test/methods.ts:110",
+        "test/stream.ts:1281"
+      ],
+      "targets": [
+        "source.core.Ky:Ky.constructor",
+        "source.utils.body:withProgress"
+      ],
+      "found": [],
+      "found_by_name": [],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 2668,
+      "repo_tokens": 201007,
+      "subject": "Skip a needless request rebuild, report an unknown total as zero, and fix two stale tests"
+    },
+    {
+      "sha": "481f6f731b0c311bc2f677604aca3595558b22d1",
+      "anchors": [
+        "test/bytes.ts:25"
+      ],
+      "targets": [
+        "source.types.ResponsePromise:ResponsePromise"
+      ],
+      "found": [],
+      "found_by_name": [],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 483,
+      "repo_tokens": 164397,
+      "subject": "Fix bytes shortcut return type for Blob and Response compatibility"
+    },
+    {
+      "sha": "06ebf18e1927b3772726037bda5a78d4b7eb6dba",
+      "anchors": [
+        "test/request-stream-support.ts:1",
+        "test/stream.ts:60"
+      ],
+      "targets": [
+        "source.types.options:KyOptions",
+        "source.utils.body:streamRequest"
+      ],
+      "found": [],
+      "found_by_name": [],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 1007,
+      "repo_tokens": 160979,
+      "subject": "Handle unsupported streaming uploads gracefully"
+    },
+    {
+      "sha": "8cf26e0e78d7a734f5e2846bdd65b66a936c13b3",
+      "anchors": [
+        "test/main.ts:2325"
+      ],
+      "targets": [
+        "source.utils.merge:deepMergeInternal"
+      ],
+      "found": [],
+      "found_by_name": [],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 928,
+      "repo_tokens": 160209,
+      "subject": "Fix stale array entries when merging JSON objects"
+    },
+    {
+      "sha": "854608078545442344a29a0714a50b978e6d77e9",
+      "anchors": [
+        "test/http-error.ts:335"
+      ],
+      "targets": [
+        "source.core.Ky:Ky.#readResponseText"
+      ],
+      "found": [],
+      "found_by_name": [],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 6119,
+      "repo_tokens": 159977,
+      "subject": "Fix UTF-8 decoding of JSON error responses"
+    },
+    {
+      "sha": "6520f642c2a237ac39cde0ce8ce02b6e1ecf4db9",
+      "anchors": [
+        "test/browser.ts:425",
+        "test/retry.ts:4"
+      ],
+      "targets": [
+        "source.core.Ky:Ky.#fetch",
+        "source.core.Ky:Ky.#withManagedSignal",
+        "source.core.Ky:Ky.#wrapRequestWithUploadProgress"
+      ],
+      "found": [],
+      "found_by_name": [],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 6307,
+      "repo_tokens": 159756,
+      "subject": "Fix retry abort propagation and uploads without request stream support"
+    }
+  ]
+}

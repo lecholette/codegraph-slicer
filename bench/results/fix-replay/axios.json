@@ -2,10 +2,11 @@
   "summary": {
     "repo": "axios",
     "lang": "typescript",
-    "commits_scored": 4,
-    "commits_skipped": 1,
-    "mean_recall": 0.25,
+    "commits_scored": 5,
+    "commits_skipped": 3,
+    "mean_recall": 0.2,
     "all_targets_found": 1,
+    "mean_recall_by_name": 0.2,
     "median_slice_tokens": 804,
     "max_tokens": 8000
   },
@@ -21,15 +22,15 @@
         "tests/unit/adapters/fetch.test.js:2207"
       ],
       "targets": [
-        "lib.adapters.fetch:cancelProbeBody",
         "lib.adapters.fetch:factory",
-        "lib.adapters.fetch:ignoreRejection"
+        "lib.adapters.fetch:maybeWithAuthCredentials"
       ],
       "found": [],
+      "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
       "slice_tokens": 804,
-      "repo_tokens": 384014,
+      "repo_tokens": 383656,
       "subject": "fix(fetch): cancel ReadableStream body after response stream capability probe (#11241)"
     },
     {
@@ -39,14 +40,15 @@
       ],
       "targets": [
         "lib.core.Axios:Axios.getUri",
-        "lib.core.assertValidRequestUrl:assertValidRequestUrl",
+        "lib.core.dispatchRequest:assertValidRequestUrl",
         "lib.core.dispatchRequest:dispatchRequest"
       ],
       "found": [],
+      "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
       "slice_tokens": 353,
-      "repo_tokens": 382163,
+      "repo_tokens": 381961,
       "subject": "fix(core): reject nullish url in getUri like dispatched requests (#11453)"
     },
     {
@@ -61,36 +63,62 @@
       "found": [
         "lib.helpers.trackStream:trackStream"
       ],
+      "found_by_name": [
+        "lib.helpers.trackStream:trackStream"
+      ],
       "recall": 1.0,
       "all_found": true,
       "slice_tokens": 1330,
-      "repo_tokens": 381198,
+      "repo_tokens": 379952,
       "subject": "fix(fetch): close source streams after size-limit errors (#11239)"
     },
     {
       "sha": "bd3401f1c5f9a9922c68f1d42f7ebdc03a4b9533",
       "anchors": [
-        "tests.browser.requestUrl.browser.test:RecordingXMLHttpRequest",
         "tests.browser.requestUrl.browser.test:RecordingXMLHttpRequest.abort",
         "tests.browser.requestUrl.browser.test:RecordingXMLHttpRequest.addEventListener",
         "tests.browser.requestUrl.browser.test:RecordingXMLHttpRequest.constructor",
         "tests.browser.requestUrl.browser.test:RecordingXMLHttpRequest.getAllResponseHeaders",
-        "tests.browser.requestUrl.browser.test:RecordingXMLHttpRequest.open"
+        "tests.browser.requestUrl.browser.test:RecordingXMLHttpRequest.open",
+        "tests.browser.requestUrl.browser.test:RecordingXMLHttpRequest.send"
       ],
       "targets": [
-        "lib.adapters.adapters:isBuiltinAdapter",
-        "lib.adapters.fetch:createAdapter",
         "lib.adapters.fetch:getFetch",
-        "lib.adapters.fetch:isFetchAdapter",
-        "lib.core.dispatchRequest:assertValidRequestUrl",
         "lib.core.dispatchRequest:dispatchRequest"
       ],
       "found": [],
+      "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
-      "slice_tokens": 554,
-      "repo_tokens": 379952,
+      "slice_tokens": 505,
+      "repo_tokens": 378284,
       "subject": "fix(core): reject nullish url for dispatched requests (#11237)"
+    },
+    {
+      "sha": "b628e2fcc3d26408bf9148f04dfd57391c1ffd52",
+      "error": "no indexed source symbol in the diff",
+      "subject": "fix(headers): register the Content-Encoding shortcuts and declare the Accept-Encoding ones"
+    },
+    {
+      "sha": "6f5950a920153b0da89be0acee7f24bf095fd1d5",
+      "error": "no indexed source symbol in the diff",
+      "subject": "fix(types): accept config in getAdapter (#11404)"
+    },
+    {
+      "sha": "8d415e6af9cd50a8ae27331a53b4aaf9f7e24612",
+      "anchors": [
+        "tests/unit/axiosHeaders.test.js:580"
+      ],
+      "targets": [
+        "lib.core.AxiosHeaders:matchHeaderValue"
+      ],
+      "found": [],
+      "found_by_name": [],
+      "recall": 0.0,
+      "all_found": false,
+      "slice_tokens": 7995,
+      "repo_tokens": 366999,
+      "subject": "fix(headers): bind matcher callbacks to the headers instance (#11216)"
     }
   ]
 }

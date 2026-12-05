@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Discovery + context benchmark on real bug-fix commits.
 
-For each fix commit that changes both a test and source code, check out the fixed revision, index
-it, and slice from the changed test lines (the test that pins the bug). Score whether the slice
-surfaces the source functions the real fix changed, and how many tokens it took to get there.
+Replays remediated issues. For each fix commit that changes both a test and source code: check out
+the commit BEFORE the fix, apply only the fix's test changes (the regression test, as SWE-bench
+does), index that tree, and slice from the new test. Score whether the slice surfaces the pre-fix
+source symbols the real fix went on to change, and how many tokens it took to get there.
 
     python bench/fix_context.py --repo PATH --lang python|typescript [--commits 8] [--max-tokens 8000]
 
@@ -27,10 +28,11 @@ from pathlib import Path
 LANG_EXT = {
     "python": (".py",),
     "typescript": (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"),
+    "java": (".java",),
 }
-TEST_RE = re.compile(r"(^|/)(tests?|__tests__|spec)/|(^|/)test_[^/]+\.py$|_test\.py$|\.(test|spec)\.[jt]sx?$")
+TEST_RE = re.compile(r"(^|/)(tests?|__tests__|spec)/|(^|/)test_[^/]+\.py$|_test\.py$|\.(test|spec)\.[jt]sx?$|Tests?\.java$")
 FIX_RE = re.compile(r"\b(fix|fixes|fixed|bug|regression|correct|handle)\b", re.I)
-HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 SPAN_RE = re.compile(r"^(?P<path>[^\s:]+):(?P<start>\d+)-(?P<end>\d+)", re.M)
 
 
@@ -62,19 +64,49 @@ def candidate_commits(repo: Path, lang: str, limit: int, scan: int) -> list[tupl
     return picked
 
 
-def changed_lines(repo: Path, sha: str, exts: tuple[str, ...]) -> dict[str, set[int]]:
-    """New-side line numbers per file changed by the commit (additions and the line after a deletion)."""
+def changed_lines(repo: Path, sha: str, exts: tuple[str, ...], side: str) -> dict[str, set[int]]:
+    """Changed line numbers per file, on the "old" (pre-fix) or "new" (post-fix) side of the diff.
+
+    A pure insertion has no old lines; it counts the old line it was inserted after (and the next),
+    since that is where a fixer has to look.
+    """
     diff = git(repo, "diff", "-U0", f"{sha}^", sha)
     lines: dict[str, set[int]] = {}
-    current = None
+    old_path = new_path = None
     for row in diff.splitlines():
-        if row.startswith("+++ "):
-            path = row[6:] if row.startswith("+++ b/") else None
-            current = path if path and path.endswith(exts) else None
-        elif current and (m := HUNK_RE.match(row)):
-            start, count = int(m[1]), int(m[2] or 1)
-            lines.setdefault(current, set()).update(range(start, start + max(count, 1)))
+        if row.startswith("--- "):
+            old_path = row[6:] if row.startswith("--- a/") else None
+        elif row.startswith("+++ "):
+            new_path = row[6:] if row.startswith("+++ b/") else None
+        elif m := HUNK_RE.match(row):
+            if side == "old":
+                path, start, count = old_path, int(m[1]), int(m[2] or 1)
+                span = range(start, start + count) if count else range(max(start, 1), start + 2)
+            else:
+                path, start, count = new_path, int(m[3]), int(m[4] or 1)
+                span = range(start, start + max(count, 1))
+            if path and path.endswith(exts):
+                lines.setdefault(path, set()).update(span)
     return lines
+
+
+def drop_container_anchors(db: Path, symbols: set[str]) -> set[str]:
+    """Keep `Class.method` anchors over the bare `Class` anchor (a changed import/field line otherwise
+    anchors the whole test class, which eats the budget). Only classes are dropped: a test function
+    that defines a nested route `test_x.index` must stay, since its body is what calls the code."""
+    con = sqlite3.connect(db)
+    kinds = dict(con.execute("select symbol_id, kind from symbols").fetchall())
+    con.close()
+    return {
+        s for s in symbols
+        if kinds.get(s) not in {"class", "interface", "enum", "record"}
+        or not any(o != s and o.startswith(s + ".") for o in symbols)
+    }
+
+
+def base_name(symbol: str) -> str:
+    """Symbol without a Java-style overload suffix (`Foo.value#7` -> `Foo.value`)."""
+    return symbol.split("#", 1)[0]
 
 
 def enclosing_symbols(db: Path, path: str, lines: set[int]) -> set[str]:
@@ -117,10 +149,20 @@ def slice_symbols(doc: dict) -> tuple[set[str], list[tuple[str, int, int]]]:
 
 
 def evaluate(repo: Path, lang: str, sha: str, max_tokens: int, workdir: Path) -> dict:
+    """Replay a remediated issue: pre-fix code + the fix's new tests, slice from those tests,
+    score against the pre-fix symbols the real fix went on to change."""
     exts = LANG_EXT[lang]
     tree = workdir / sha[:12]
-    git(repo, "worktree", "add", "--detach", "-f", str(tree), sha, timeout=600)
+    git(repo, "worktree", "add", "--detach", "-f", str(tree), f"{sha}^", timeout=600)
     try:
+        test_files = [p for p in git(repo, "diff", "--name-only", f"{sha}^", sha).splitlines()
+                      if p.endswith(exts) and is_test(p)]
+        if test_files:
+            patch = git(repo, "diff", "--binary", f"{sha}^", sha, "--", *test_files)
+            applied = subprocess.run(["git", "-C", str(tree), "apply", "--whitespace=nowarn", "-"],
+                                     input=patch, capture_output=True, text=True, timeout=120)
+            if applied.returncode != 0:
+                return {"sha": sha, "error": "test patch did not apply: " + applied.stderr.strip()[-150:]}
         db = workdir / f"{sha[:12]}.sqlite"
         sync = subprocess.run(
             [sys.executable, "-m", "codegraph_slicer", "sync", str(tree), "--db", str(db), "--skip-unparseable"],
@@ -128,12 +170,15 @@ def evaluate(repo: Path, lang: str, sha: str, max_tokens: int, workdir: Path) ->
         )
         if sync.returncode != 0:
             return {"sha": sha, "error": "sync: " + sync.stderr.strip()[-200:]}
-        changed = changed_lines(repo, sha, exts)
         test_syms, target_syms, test_lines = set(), set(), []
-        for path, lines in changed.items():
-            (test_syms if is_test(path) else target_syms).update(enclosing_symbols(db, path, lines))
+        for path, lines in changed_lines(repo, sha, exts, "new").items():
             if is_test(path):
-                test_lines += [f"{path}:{min(lines)}"]
+                test_syms |= enclosing_symbols(db, path, lines)
+                test_lines.append(f"{path}:{min(lines)}")
+        for path, lines in changed_lines(repo, sha, exts, "old").items():
+            if not is_test(path):
+                target_syms |= enclosing_symbols(db, path, lines)
+        test_syms = drop_container_anchors(db, test_syms)
         if not target_syms:
             return {"sha": sha, "error": "no indexed source symbol in the diff"}
         if not test_lines:
@@ -145,6 +190,8 @@ def evaluate(repo: Path, lang: str, sha: str, max_tokens: int, workdir: Path) ->
             return {"sha": sha, "error": "slice: " + doc["error"]}
         got, _ = slice_symbols(doc)
         hit = sorted(target_syms & got)
+        got_names = {base_name(g) for g in got}
+        by_name = sorted(t for t in target_syms if base_name(t) in got_names)
         repo_tokens = sum(len((tree / p).read_text(errors="replace")) // 4
                           for p in git(tree, "ls-files").splitlines() if p.endswith(exts))
         return {
@@ -152,6 +199,7 @@ def evaluate(repo: Path, lang: str, sha: str, max_tokens: int, workdir: Path) ->
             "anchors": anchors,
             "targets": sorted(target_syms),
             "found": hit,
+            "found_by_name": by_name,
             "recall": round(len(hit) / len(target_syms), 3),
             "all_found": len(hit) == len(target_syms),
             "slice_tokens": doc.get("tokens"),
@@ -189,6 +237,7 @@ def main(argv: list[str] | None = None) -> int:
         "commits_skipped": len(rows) - len(scored),
         "mean_recall": round(sum(r["recall"] for r in scored) / len(scored), 3) if scored else None,
         "all_targets_found": sum(r["all_found"] for r in scored),
+        "mean_recall_by_name": round(sum(len(r["found_by_name"]) / len(r["targets"]) for r in scored) / len(scored), 3) if scored else None,
         "median_slice_tokens": sorted(r["slice_tokens"] for r in scored)[len(scored) // 2] if scored else None,
         "max_tokens": args.max_tokens,
     }
