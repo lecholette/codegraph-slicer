@@ -659,13 +659,14 @@ is made.
 
 ### Go and Rust
 
-- Go module ids come from `go.mod` plus the package directory
-  (`example.com/m/pkg`). Every `.go` file in a directory shares that one
-  module id, as Go packages do. Without a root `go.mod`, the file's relative
-  directory path is the module id (`x/util`), so same-named packages in
-  different directories stay separate.
-- Only the root `go.mod` is read; nested `go.mod` files in subdirectories are
-  ignored, so a nested module keeps the root module id plus its path.
+- Go module ids come from the nearest `go.mod` at or above the file, plus the
+  package directory relative to it (`example.com/m/pkg`). Nested modules get
+  their own path (`raft-compat/go.mod` declaring `github.com/hashicorp/raft/compat`
+  gives `github.com/hashicorp/raft/compat/testcluster`), and imports between
+  modules in the same repo resolve. Every `.go` file in a directory shares one
+  module id, as Go packages do. A file with no `go.mod` above it uses its
+  relative directory path (`x/util`), so same-named packages in different
+  directories stay separate.
 - A Go type gets an `INHERITS` edge to each in-repo interface whose required
   methods its method set covers, pointer receivers included. Satisfaction is
   structural, so no `implements` clause is needed.

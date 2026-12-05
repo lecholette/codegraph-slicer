@@ -375,31 +375,31 @@ def detect_layout(paths) -> tuple[str, frozenset[str]]:
     return source_root, packages
 
 
-def _dispatch_java(path, source, source_root, path_aliases, go_module, root):
+def _dispatch_java(path, source, source_root, path_aliases, go_module, root, go_modules=None):
     from .java_extractor import extract_java_file
 
     return extract_java_file(path, source, source_root)
 
 
-def _dispatch_ts_js(path, source, source_root, path_aliases, go_module, root):
+def _dispatch_ts_js(path, source, source_root, path_aliases, go_module, root, go_modules=None):
     from .ts_extractor import extract_typescript_file
 
     return extract_typescript_file(path, source, source_root, path_aliases)
 
 
-def _dispatch_go(path, source, source_root, path_aliases, go_module, root):
+def _dispatch_go(path, source, source_root, path_aliases, go_module, root, go_modules=None):
     from .go_extractor import extract_go_file
 
-    return extract_go_file(path, source, source_root, go_module)
+    return extract_go_file(path, source, source_root, go_module, go_modules)
 
 
-def _dispatch_rust(path, source, source_root, path_aliases, go_module, root):
+def _dispatch_rust(path, source, source_root, path_aliases, go_module, root, go_modules=None):
     from .rust_extractor import extract_rust_file
 
     return extract_rust_file(path, source, source_root, root)
 
 
-def _dispatch_csharp(path, source, source_root, path_aliases, go_module, root):
+def _dispatch_csharp(path, source, source_root, path_aliases, go_module, root, go_modules=None):
     from .csharp_extractor import extract_csharp_file
 
     return extract_csharp_file(path, source, source_root)
@@ -423,12 +423,15 @@ def extract_file(
     go_module: str = "",
     *,
     root: str = "",
+    go_modules: dict[str, str] | None = None,
 ) -> FileAnalysis:
     """Extract one file; string constants naming a module in `packages` become IMPORTS."""
     valid_path(path)
     extension_extractor = _EXTENSION_EXTRACTORS.get(PurePosixPath(path).suffix)
     if extension_extractor is not None:
-        return extension_extractor(path, source, source_root, path_aliases, go_module, root)
+        return extension_extractor(
+            path, source, source_root, path_aliases, go_module, root, go_modules
+        )
     if b"\0" in source:
         raise CodeGraphParseError(f"binary source: {path}")
     try:

@@ -68,7 +68,7 @@ def _worker_init() -> None:
         pass
 
 
-def _extract_path(path, raw, packages, source_root, path_aliases, root, go_module="", cargo_crates=None):
+def _extract_path(path, raw, packages, source_root, path_aliases, root, go_modules=None, cargo_crates=None):
     if path.endswith(".rs"):
         from .rust_extractor import extract_rust_file
 
@@ -77,15 +77,15 @@ def _extract_path(path, raw, packages, source_root, path_aliases, root, go_modul
     if path_aliases is not None:
         args = (*args, path_aliases)
     if path.endswith(".go"):
-        return extract_file(*args, go_module=go_module)
+        return extract_file(*args, go_modules=go_modules)
     return extract_file(*args)
 
 
 def _extract_worker(task):
-    path, raw, packages, source_root, path_aliases, root, go_module, cargo_crates = task
+    path, raw, packages, source_root, path_aliases, root, go_modules, cargo_crates = task
     try:
         return path, _extract_path(
-            path, raw, packages, source_root, path_aliases, root, go_module, cargo_crates
+            path, raw, packages, source_root, path_aliases, root, go_modules, cargo_crates
         ), None
     except CodeGraphParseError as exc:
         return path, None, str(exc)
@@ -161,7 +161,7 @@ def _raw_stem_module(
     path: str,
     source_root: str,
     root: str = "",
-    go_module: str = "",
+    go_modules: dict[str, str] | None = None,
     cargo_crates: dict[str, str] | None = None,
 ) -> str:
     if path.endswith(".py"):
@@ -173,7 +173,7 @@ def _raw_stem_module(
     if path.endswith(".go"):
         from .go_extractor import go_module_name
 
-        return go_module_name(path, go_module)
+        return go_module_name(path, go_modules)
     if path.endswith(".rs"):
         from .rust_extractor import rust_module_name
 
@@ -242,10 +242,10 @@ def _cargo_digest(manifests: dict[str, bytes]) -> bytes:
     return digest.digest()
 
 
-def _note_cargo_manifest(
-    directory: Path, root: Path, manifests: dict[str, bytes]
+def _note_manifest(
+    directory: Path, root: Path, filename: str, manifests: dict[str, bytes]
 ) -> None:
-    path = directory / "Cargo.toml"
+    path = directory / filename
     if path.is_symlink():
         return
     try:
@@ -264,52 +264,73 @@ def _visible_child_dirs(dirnames: list[str], include_hidden: bool) -> list[str]:
     ]
 
 
-def _note_ancestor_cargo_manifests(
-    start: Path, root: Path, manifests: dict[str, bytes]
+def _note_ancestor_manifests(
+    start: Path, root: Path, filename: str, manifests: dict[str, bytes]
 ) -> None:
-    """Note every Cargo.toml from ``start`` up to (and including) ``root``."""
+    """Note every ``filename`` from ``start`` up to (and including) ``root``."""
     for ancestor in (start, *start.parents):
         if ancestor == root or root in ancestor.parents:
-            _note_cargo_manifest(ancestor, root, manifests)
+            _note_manifest(ancestor, root, filename, manifests)
 
 
-def _note_subtree_cargo_manifests(
-    base: Path, root: Path, include_hidden: bool, manifests: dict[str, bytes]
+def _note_subtree_manifests(
+    base: Path, root: Path, include_hidden: bool, filename: str,
+    manifests: dict[str, bytes],
 ) -> None:
-    """Note every Cargo.toml under ``base``."""
+    """Note every ``filename`` under ``base``."""
     for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
         dirnames[:] = _visible_child_dirs(dirnames, include_hidden)
-        if "Cargo.toml" in filenames:
-            _note_cargo_manifest(Path(dirpath), root, manifests)
+        if filename in filenames:
+            _note_manifest(Path(dirpath), root, filename, manifests)
+
+
+def _read_workspace_manifests(
+    root: Path, scopes: tuple[str, ...], include_hidden: bool, filename: str
+) -> dict[str, bytes]:
+    """Every ``filename`` under the workspace, keyed by root-relative directory."""
+    manifests: dict[str, bytes] = {}
+    for base in [root / s for s in scopes] if scopes else [root]:
+        start = base if base.is_dir() else base.parent
+        _note_ancestor_manifests(start, root, filename, manifests)
+        if base.is_dir():
+            _note_subtree_manifests(base, root, include_hidden, filename, manifests)
+    return manifests
 
 
 def _read_workspace_cargo_manifests(
     root: Path, scopes: tuple[str, ...], include_hidden: bool
 ) -> dict[str, bytes]:
     """Every Cargo.toml under the workspace, keyed by root-relative directory."""
-    manifests: dict[str, bytes] = {}
-    for base in [root / s for s in scopes] if scopes else [root]:
-        start = base if base.is_dir() else base.parent
-        _note_ancestor_cargo_manifests(start, root, manifests)
-        if base.is_dir():
-            _note_subtree_cargo_manifests(base, root, include_hidden, manifests)
-    return manifests
+    return _read_workspace_manifests(root, scopes, include_hidden, "Cargo.toml")
 
 
-def _read_go_module(root: Path) -> str:
-    path = root / "go.mod"
-    if not path.is_file() or path.is_symlink():
-        return ""
-    try:
-        return _parse_go_module(path.read_bytes())
-    except OSError:
-        return ""
+def _go_module_map(manifests: dict[str, bytes]) -> dict[str, str]:
+    """Root-relative go.mod directory -> module path, from snapshot go.mod text."""
+    modules = {}
+    for directory, source in manifests.items():
+        name = _parse_go_module(source)
+        if name:
+            modules[directory] = name
+    return modules
+
+
+def _go_module_digest(go_modules: dict[str, str] | None) -> bytes:
+    digest = hashlib.sha256()
+    modules = go_modules or {}
+    for directory in sorted(modules):
+        digest.update(directory.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(modules[directory].encode("utf-8"))
+        digest.update(b"\0")
+    return digest.digest()
+
+
 def _is_disambiguated_module(
     path: str,
     module: str,
     source_root: str,
     root: str = "",
-    go_module: str = "",
+    go_modules: dict[str, str] | None = None,
     cargo_crates: dict[str, str] | None = None,
 ) -> bool:
     """True when ``module`` was renamed by ``_disambiguate_analysis``.
@@ -319,7 +340,7 @@ def _is_disambiguated_module(
     rename always appends a ``_suffix``, so the module no longer ends in the stem.
     """
     if module == _raw_stem_module(
-        path, source_root, root, go_module, cargo_crates
+        path, source_root, root, go_modules, cargo_crates
     ):
         return False
     stem = PurePosixPath(path).stem
@@ -763,11 +784,33 @@ def _git_tree_sources(
     return files, skipped
 
 
+def _note_config_blob(
+    path_text: str,
+    oid_text: str,
+    include_hidden: bool,
+    found: dict[str, str],
+    go_mods: dict[str, str],
+    cargo: dict[str, str],
+) -> None:
+    """Record one git-tree config blob in the map its path selects."""
+    if path_text in {"tsconfig.json", "jsconfig.json"}:
+        found[path_text] = oid_text
+        return
+    rel = PurePosixPath(path_text)
+    if _should_skip_rel_path(rel.parts, include_hidden):
+        return
+    if path_text == "go.mod" or path_text.endswith("/go.mod"):
+        go_mods[_posix_dir_name(rel.parent)] = oid_text
+    elif path_text == "Cargo.toml" or path_text.endswith("/Cargo.toml"):
+        cargo[_posix_dir_name(rel.parent)] = oid_text
+
+
 def _git_tree_config_blobs(
     ls_tree: bytes, include_hidden: bool
-) -> tuple[str | None, str | None, str | None, dict[str, str]]:
-    """Blob oids of tsconfig.json, jsconfig.json, root go.mod and every Cargo.toml."""
+) -> tuple[str | None, str | None, dict[str, str], dict[str, str]]:
+    """Blob oids of tsconfig.json, jsconfig.json, every go.mod and Cargo.toml."""
     found: dict[str, str] = {}
+    go_mods: dict[str, str] = {}
     cargo: dict[str, str] = {}
     for entry in ls_tree.split(b"\0"):
         if not entry:
@@ -776,18 +819,18 @@ def _git_tree_config_blobs(
         _, typ, oid = meta.split()
         if typ != b"blob":
             continue
-        path_text = raw_path.decode("utf8", "replace")
-        oid_text = oid.decode("ascii")
-        if path_text in {"tsconfig.json", "jsconfig.json", "go.mod"}:
-            found[path_text] = oid_text
-        elif path_text == "Cargo.toml" or path_text.endswith("/Cargo.toml"):
-            rel = PurePosixPath(path_text)
-            if not _should_skip_rel_path(rel.parts, include_hidden):
-                cargo[_posix_dir_name(rel.parent)] = oid_text
+        _note_config_blob(
+            raw_path.decode("utf8", "replace"),
+            oid.decode("ascii"),
+            include_hidden,
+            found,
+            go_mods,
+            cargo,
+        )
     return (
         found.get("tsconfig.json"),
         found.get("jsconfig.json"),
-        found.get("go.mod"),
+        go_mods,
         cargo,
     )
 
@@ -1120,7 +1163,9 @@ class GraphStore:
             include_hidden=include_hidden,
             skip_unparseable=skip_unparseable,
             scopes=scopes,
-            go_module=_read_go_module(root),
+            go_modules=_go_module_map(
+                _read_workspace_manifests(root, scopes, include_hidden, "go.mod")
+            ),
             cargo_manifests=_read_workspace_cargo_manifests(
                 root, scopes, include_hidden
             ),
@@ -1167,14 +1212,17 @@ class GraphStore:
         files, skipped_symlinks = _git_tree_sources(
             ls_tree, include_hidden, scopes, skip_unparseable
         )
-        tsconfig_oid, jsconfig_oid, go_mod_oid, cargo_oids = (
+        tsconfig_oid, jsconfig_oid, go_mod_oids, cargo_oids = (
             _git_tree_config_blobs(ls_tree, include_hidden)
         )
         cfg_oid = tsconfig_oid or jsconfig_oid
         tsconfig_bytes = git("cat-file", "blob", cfg_oid) if cfg_oid else b""
-        go_module = ""
-        if go_mod_oid:
-            go_module = _parse_go_module(git("cat-file", "blob", go_mod_oid))
+        go_modules = _go_module_map(
+            {
+                directory: git("cat-file", "blob", oid)
+                for directory, oid in go_mod_oids.items()
+            }
+        )
         cargo_manifests = {
             directory: git("cat-file", "blob", oid)
             for directory, oid in cargo_oids.items()
@@ -1189,7 +1237,7 @@ class GraphStore:
             include_hidden=include_hidden,
             skip_unparseable=skip_unparseable,
             scopes=scopes,
-            go_module=go_module,
+            go_modules=go_modules,
             cargo_manifests=cargo_manifests,
             preskipped=skipped_symlinks,
             csproj_dirs=_git_tree_csproj_dirs(ls_tree, include_hidden),
@@ -1207,7 +1255,7 @@ class GraphStore:
         include_hidden=False,
         skip_unparseable=False,
         scopes=(),
-        go_module="",
+        go_modules=None,
         cargo_manifests=(),
         preskipped=None,
         csproj_dirs=(),
@@ -1289,7 +1337,8 @@ class GraphStore:
             digest = base_digest.copy()
             # A layout change renames modules, so every file is re-extracted.
             digest.update(f"\0{source_root}\0{','.join(sorted(packages))}".encode())
-            digest.update(f"\0go:{go_module}".encode())
+            digest.update(b"\0go:")
+            digest.update(_go_module_digest(go_modules))
             cargo_crates = _cargo_crate_map(cargo_manifests)
             digest.update(b"\0cargo:")
             digest.update(_cargo_digest(cargo_manifests))
@@ -1312,21 +1361,21 @@ class GraphStore:
                 for p in (set(files) - set(skipped)) | set(old):
                     stem_groups[
                         _raw_stem_module(
-                            p, source_root, snapshot_root, go_module, cargo_crates
+                            p, source_root, snapshot_root, go_modules, cargo_crates
                         )
                     ].add(p)
                 affected_stems = {
                     _raw_stem_module(
-                        p, source_root, snapshot_root, go_module, cargo_crates
+                        p, source_root, snapshot_root, go_modules, cargo_crates
                     )
                     for p in (changed_set | deleted)
                 }
                 for p, mod in old_modules.items():
                     if _is_disambiguated_module(
-                        p, mod, source_root, snapshot_root, go_module, cargo_crates
+                        p, mod, source_root, snapshot_root, go_modules, cargo_crates
                     ):
                         raw_m = _raw_stem_module(
-                            p, source_root, snapshot_root, go_module, cargo_crates
+                            p, source_root, snapshot_root, go_modules, cargo_crates
                         )
                         affected_stems.add(raw_m)
                         affected_stems.add(mod)
@@ -1414,7 +1463,7 @@ class GraphStore:
                                     source_root,
                                     path_aliases,
                                     snapshot_root,
-                                    go_module,
+                                    go_modules,
                                     cargo_crates,
                                 )
                             )
@@ -1442,7 +1491,7 @@ class GraphStore:
                             source_root,
                             path_aliases,
                             snapshot_root,
-                            go_module,
+                            go_modules,
                             cargo_crates,
                         )
                     except CodeGraphParseError as exc:
@@ -1465,7 +1514,7 @@ class GraphStore:
                     source_root,
                     path_aliases,
                     snapshot_root,
-                    go_module,
+                    go_modules,
                     cargo_crates,
                 ),
                 _insert_analysis,
@@ -1478,7 +1527,7 @@ class GraphStore:
                 self._rebind(
                     source_root=source_root,
                     root=snapshot_root,
-                    go_module=go_module,
+                    go_modules=go_modules,
                     cargo_crates=cargo_crates,
                     project_dirs=frozenset(csproj_dirs),
                 )
@@ -1693,7 +1742,7 @@ class GraphStore:
         self,
         source_root: str = "",
         root: str = "",
-        go_module: str = "",
+        go_modules: dict[str, str] | None = None,
         cargo_crates: dict[str, str] | None = None,
         project_dirs: frozenset[str] = frozenset(),
     ):
@@ -1708,7 +1757,7 @@ class GraphStore:
         lang_mod_map: dict[tuple[str, str], str] = {}
         for row in file_rows:
             raw_mod = _raw_stem_module(
-                row["path"], source_root, root, go_module, cargo_crates
+                row["path"], source_root, root, go_modules, cargo_crates
             )
             if row["module"] != raw_mod:
                 lang_mod_map[(_lang_group(row["path"]), raw_mod)] = row["module"]
