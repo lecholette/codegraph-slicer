@@ -4,7 +4,7 @@ description: >-
   Proactively use whenever `codegraph-slicer` is installed and you are implementing features, fixing bugs,
   refactoring, debugging, or answering structural questions in any Python (.py), Java (.java), C# (.cs), Go (.go), Rust (.rs), TypeScript (.ts, .tsx),
   or JavaScript (.js, .jsx, .mjs, .cjs) codebase—before reading large source files (>=300 lines) or grepping across
-  packages. Static code graph (`v0.4.2`): sync, map (--recommend-workflow), route, slice (--db or zero-setup --root
+  packages. Static code graph (`v0.4.1`): sync, map (--recommend-workflow), route, slice (--db or zero-setup --root
   lazy mode, --outline --format hybrid, --contracts, a `coverage` block saying where it stopped), impact, flow,
   taint, and delta. Not for runtime behavior or running tests.
   Pairs with `datagraph-slicer` when code queries warehouse tables/dbt models (link by table name).
