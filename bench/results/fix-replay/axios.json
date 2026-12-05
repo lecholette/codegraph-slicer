@@ -5,9 +5,10 @@
     "commits_scored": 5,
     "commits_skipped": 3,
     "mean_recall": 0.2,
+    "mean_recall_hinted": 0.2,
     "all_targets_found": 1,
     "mean_recall_by_name": 0.2,
-    "median_slice_tokens": 804,
+    "median_slice_tokens": 1098,
     "max_tokens": 8000
   },
   "rows": [
@@ -29,7 +30,9 @@
       "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
-      "slice_tokens": 804,
+      "hinted": [],
+      "recall_hinted": 0.0,
+      "slice_tokens": 1098,
       "repo_tokens": 383656,
       "subject": "fix(fetch): cancel ReadableStream body after response stream capability probe (#11241)"
     },
@@ -47,7 +50,9 @@
       "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
-      "slice_tokens": 353,
+      "hinted": [],
+      "recall_hinted": 0.0,
+      "slice_tokens": 396,
       "repo_tokens": 381961,
       "subject": "fix(core): reject nullish url in getUri like dispatched requests (#11453)"
     },
@@ -68,7 +73,11 @@
       ],
       "recall": 1.0,
       "all_found": true,
-      "slice_tokens": 1330,
+      "hinted": [
+        "lib.helpers.trackStream:trackStream"
+      ],
+      "recall_hinted": 1.0,
+      "slice_tokens": 1572,
       "repo_tokens": 379952,
       "subject": "fix(fetch): close source streams after size-limit errors (#11239)"
     },
@@ -90,7 +99,9 @@
       "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
-      "slice_tokens": 505,
+      "hinted": [],
+      "recall_hinted": 0.0,
+      "slice_tokens": 565,
       "repo_tokens": 378284,
       "subject": "fix(core): reject nullish url for dispatched requests (#11237)"
     },
@@ -116,6 +127,8 @@
       "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
+      "hinted": [],
+      "recall_hinted": 0.0,
       "slice_tokens": 7995,
       "repo_tokens": 366999,
       "subject": "fix(headers): bind matcher callbacks to the headers instance (#11216)"

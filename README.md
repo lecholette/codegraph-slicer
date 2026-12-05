@@ -8,7 +8,7 @@ Ask a coding agent to change a method in a large repository and it can spend its
 
 Install the CLI and bundled skill, and your agent automatically checks repository structure before drowning in raw file reads. Small, straightforward tasks bypass slicing and go directly to the files; large monoliths and cross-package changes get structural context first—either from a fast local SQLite index (`sync` + `slice --db`) or immediately with zero upfront indexing via target-seeded lazy slicing (`slice --root .`).
 
-**`v0.3.20`** · Python 3.12+ · **Python, Java, TypeScript, JavaScript, C#, Go, and Rust** · Apache 2.0
+**`v0.4.0`** · Python 3.12+ · **Python, Java, TypeScript, JavaScript, C#, Go, and Rust** · Apache 2.0
 
 ---
 
@@ -33,7 +33,7 @@ Install the CLI and bundled skill, and your agent automatically checks repositor
 ### Step 1: Install the CLI (Python 3.12+)
 
 ```sh
-uv tool install "git+https://github.com/lecholette/codegraph-slicer.git@v0.3.20"
+uv tool install "git+https://github.com/lecholette/codegraph-slicer.git@v0.4.0"
 ```
 
 ### Step 2: Install the Agent Skill (Pick Your Harness)
@@ -41,17 +41,17 @@ uv tool install "git+https://github.com/lecholette/codegraph-slicer.git@v0.3.20"
 ```sh
 # Claude Code:
 mkdir -p "$HOME/.claude/skills/codegraph-slicer" && \
-  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.20/.claude/skills/codegraph-slicer/SKILL.md" \
+  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.4.0/.claude/skills/codegraph-slicer/SKILL.md" \
   -o "$HOME/.claude/skills/codegraph-slicer/SKILL.md"
 
 # Cursor (Global):
 mkdir -p "$HOME/.cursor/skills/codegraph-slicer" && \
-  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.20/.claude/skills/codegraph-slicer/SKILL.md" \
+  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.4.0/.claude/skills/codegraph-slicer/SKILL.md" \
   -o "$HOME/.cursor/skills/codegraph-slicer/SKILL.md"
 
 # Codex (User):
 mkdir -p "$HOME/.codex/skills/codegraph-slicer" && \
-  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.20/.claude/skills/codegraph-slicer/SKILL.md" \
+  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.4.0/.claude/skills/codegraph-slicer/SKILL.md" \
   -o "$HOME/.codex/skills/codegraph-slicer/SKILL.md"
 ```
 
@@ -135,19 +135,19 @@ Requires **Python 3.12+** (`3.12`, `3.13`, or `3.14`) and **Git** (to install fr
 
 ```sh
 # With uv (recommended):
-uv tool install "git+https://github.com/lecholette/codegraph-slicer.git@v0.3.20"
+uv tool install "git+https://github.com/lecholette/codegraph-slicer.git@v0.4.0"
 
 # Or upgrade an existing uv tool installation:
-uv tool install --force "git+https://github.com/lecholette/codegraph-slicer.git@v0.3.20"
+uv tool install --force "git+https://github.com/lecholette/codegraph-slicer.git@v0.4.0"
 
 # Or with pip:
-python3 -m pip install "git+https://github.com/lecholette/codegraph-slicer.git@v0.3.20"
+python3 -m pip install "git+https://github.com/lecholette/codegraph-slicer.git@v0.4.0"
 ```
 
 Verify installation:
 
 ```sh
-codegraph-slicer --version   # codegraph-slicer 0.3.20
+codegraph-slicer --version   # codegraph-slicer 0.4.0
 codegraph-slicer --help
 ```
 
@@ -164,7 +164,7 @@ The bundled [`SKILL.md`](.claude/skills/codegraph-slicer/SKILL.md) teaches your 
 
 ```sh
 mkdir -p "$HOME/.claude/skills/codegraph-slicer" && \
-  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.20/.claude/skills/codegraph-slicer/SKILL.md" \
+  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.4.0/.claude/skills/codegraph-slicer/SKILL.md" \
   -o "$HOME/.claude/skills/codegraph-slicer/SKILL.md"
 ```
 
@@ -173,12 +173,12 @@ mkdir -p "$HOME/.claude/skills/codegraph-slicer" && \
 ```sh
 # Global user skill:
 mkdir -p "$HOME/.cursor/skills/codegraph-slicer" && \
-  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.20/.claude/skills/codegraph-slicer/SKILL.md" \
+  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.4.0/.claude/skills/codegraph-slicer/SKILL.md" \
   -o "$HOME/.cursor/skills/codegraph-slicer/SKILL.md"
 
 # Or repository-scoped skill:
 mkdir -p .cursor/skills/codegraph-slicer && \
-  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.20/.claude/skills/codegraph-slicer/SKILL.md" \
+  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.4.0/.claude/skills/codegraph-slicer/SKILL.md" \
   -o .cursor/skills/codegraph-slicer/SKILL.md
 ```
 
@@ -187,12 +187,12 @@ mkdir -p .cursor/skills/codegraph-slicer && \
 ```sh
 # User-scoped skill:
 mkdir -p "$HOME/.codex/skills/codegraph-slicer" && \
-  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.20/.claude/skills/codegraph-slicer/SKILL.md" \
+  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.4.0/.claude/skills/codegraph-slicer/SKILL.md" \
   -o "$HOME/.codex/skills/codegraph-slicer/SKILL.md"
 
 # Or repository-scoped skill:
 mkdir -p .agents/skills/codegraph-slicer && \
-  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.20/.claude/skills/codegraph-slicer/SKILL.md" \
+  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.4.0/.claude/skills/codegraph-slicer/SKILL.md" \
   -o .agents/skills/codegraph-slicer/SKILL.md
 ```
 
@@ -200,7 +200,7 @@ mkdir -p .agents/skills/codegraph-slicer && \
 
 ```sh
 mkdir -p "$HOME/.gemini/skills/codegraph-slicer" && \
-  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.20/.claude/skills/codegraph-slicer/SKILL.md" \
+  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.4.0/.claude/skills/codegraph-slicer/SKILL.md" \
   -o "$HOME/.gemini/skills/codegraph-slicer/SKILL.md"
 ```
 
@@ -208,7 +208,7 @@ mkdir -p "$HOME/.gemini/skills/codegraph-slicer" && \
 
 ```sh
 mkdir -p "$HOME/.gemini/config/skills/codegraph-slicer" && \
-  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.20/.claude/skills/codegraph-slicer/SKILL.md" \
+  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.4.0/.claude/skills/codegraph-slicer/SKILL.md" \
   -o "$HOME/.gemini/config/skills/codegraph-slicer/SKILL.md"
 ```
 
@@ -216,7 +216,7 @@ mkdir -p "$HOME/.gemini/config/skills/codegraph-slicer" && \
 
 ```sh
 mkdir -p "$HOME/.config/opencode/skills/codegraph-slicer" && \
-  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.3.20/.claude/skills/codegraph-slicer/SKILL.md" \
+  curl -fsSL "https://raw.githubusercontent.com/lecholette/codegraph-slicer/v0.4.0/.claude/skills/codegraph-slicer/SKILL.md" \
   -o "$HOME/.config/opencode/skills/codegraph-slicer/SKILL.md"
 ```
 
@@ -377,6 +377,31 @@ The built-in `typescript`/`javascript` spec covers Express/Koa/Fastify `req.quer
 - Languages without a registered provider (Java, C#, Go, Rust) are skipped, and functions the Python `flow` engine rejects are treated as opaque; absence of a finding is not a guarantee of safety.
 
 ---
+
+
+### 6. Know Where a Slice Stopped (`coverage`)
+
+A slice is only useful if the model knows what it left out. Every `slice --db` result now carries a compact `coverage` block (JSON key; trailing section in markdown/xml/hybrid) when the slice stopped short of something:
+
+| Field | Tells the model |
+| --- | --- |
+| `depth.frontier` | Included functions whose own callees were not expanded (slices go one call level down), naming those callees |
+| `unresolved` | Calls the graph couldn't bind, with up to 3 name-matched candidate symbols (hints, not edges) |
+| `overloads` | The overload included and its siblings (Java `name#N`) |
+| `anchor_fallbacks` | Anchors that resolved much wider than asked, such as a line inside an anonymous JS callback resolving to the whole module |
+| `budget.dropped` | Symbols cut by `--max-tokens` |
+| `next` | Up to 3 ready-to-run anchors that extend the slice |
+
+It is capped at about 600 tokens inside `--max-tokens`, omitted when empty, and at budgets of 2000+ a small reservation keeps it present on slices that fill the budget. `--no-coverage` turns it off.
+
+```bash
+codegraph-slicer slice --db "$GRAPH" pkg/chain.py:10 --format json
+# ... "coverage": {"depth": {"callee_levels": 1, "frontier": [{"symbol": "pkg.chain:b", "unexpanded_callees": ["pkg.chain:c"]}]},
+#                 "unresolved": [{"from": "pkg.chain:a", "line": 10, "call": "obj.run", "candidates": ["pkg.foo:Foo.run"]}],
+#                 "next": ["pkg.chain:c", "pkg.foo:Foo.run"]}
+```
+
+`bench/fix_context.py` measures this on real history: it replays remediated issues (pre-fix code plus only the fix's new test), slices from the test, and scores whether the code the fix changed is in the slice or named by `coverage`. See `bench/RESULTS.md`.
 
 ## Using codegraph-slicer and datagraph-slicer Together
 
@@ -559,6 +584,7 @@ On small repositories with no monoliths (`ScaleRecommendation` reports `bypass_s
 | **`impact`** | Bounded transitive caller reachability (`--max-depth`, `--max-nodes`, `--unknown-boundaries`; JSON/Markdown/XML/Hybrid). |
 | **`flow`** | Intraprocedural Python control/data-flow slice (`--variable`, `--line`, `--direction backward\|forward`, `--data-only`, `--compact`). Python anchors only. |
 | **`taint`** | Interprocedural source-to-sink taint over resolved `CALLS` edges (`--spec`, `--from`, `--sink-cwe`, `--max-depth`, `--max-paths`; JSON/Markdown). Python, TypeScript, and JavaScript. |
+| **`slice` coverage** | `coverage` block on every `--db` slice: unexpanded callees, unresolved calls with candidates, overloads, anchor fallbacks, budget drops, next anchors (`--no-coverage` to suppress). |
 | **`delta`** | Base-vs-head snapshot diff reporting modified symbols, added/removed edges, new cycles, complexity drift, and `--forbid-import` violations (`--projection legacy\|v2`). |
 
 ### Language Support Matrix

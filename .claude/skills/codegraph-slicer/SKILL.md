@@ -4,8 +4,9 @@ description: >-
   Proactively use whenever `codegraph-slicer` is installed and you are implementing features, fixing bugs,
   refactoring, debugging, or answering structural questions in any Python (.py), Java (.java), C# (.cs), Go (.go), Rust (.rs), TypeScript (.ts, .tsx),
   or JavaScript (.js, .jsx, .mjs, .cjs) codebase—before reading large source files (>=300 lines) or grepping across
-  packages. Static code graph (`v0.3.19`): sync, map (--recommend-workflow), route, slice (--db or zero-setup --root
-  lazy mode, --outline --format hybrid, --contracts), impact, flow, and delta. Not for runtime behavior or running tests.
+  packages. Static code graph (`v0.4.0`): sync, map (--recommend-workflow), route, slice (--db or zero-setup --root
+  lazy mode, --outline --format hybrid, --contracts, a `coverage` block saying where it stopped), impact, flow,
+  taint, and delta. Not for runtime behavior or running tests.
   Pairs with `datagraph-slicer` when code queries warehouse tables/dbt models (link by table name).
 ---
 
@@ -88,6 +89,7 @@ Errors go to stderr with exit 2. An empty result is exit 0.
 - Bounded transitive callers: `codegraph-slicer impact package.module:func --db "$GRAPH" --max-depth 3 --max-nodes 200 --format hybrid` (or `--format markdown` / `--format xml`)
 - Where does a value come from (backward line slice): `codegraph-slicer flow --db "$GRAPH" package.module:func --variable total --line 42 --format markdown`
 - What a value feeds (forward data slice): `codegraph-slicer flow --db "$GRAPH" package.module:func --variable x --direction forward --data-only --format markdown`
+- Source-to-sink data paths across functions (Python, TypeScript, JavaScript; CWE-tagged; also useful to trace where a bad value came from): `codegraph-slicer taint --db "$GRAPH" --format markdown` (`--spec typescript` for TS/JS, `--from <anchor>`, `--sink-cwe CWE-89`, `--spec custom.json`). Findings carry every hop; slice the hop functions before fixing.
 - Branch vs base: sync each revision into its own database, then diff them:
 
   ```bash
@@ -103,6 +105,19 @@ Errors go to stderr with exit 2. An empty result is exit 0.
 Anchors: `pkg.mod:qualname`, `pkg.mod:` (whole module), `path/file.py:qualname`, `path/File.java:Class.method`, `path/file.ts:Class.method`, `path/file.js:Class.method`, or `path/file:LINE`.
 `flow` takes only Python (`.py`) function or method anchors.
 
+## Read the `coverage` block (where the slice stopped)
+
+Every `slice --db` result ends with a `coverage` block (JSON key, or a trailing section in markdown/xml/hybrid) whenever the slice stopped short of something. It's capped at about 600 tokens inside `--max-tokens`; at budgets of 2000+ some budget is reserved so a full slice still reports it. Absent means nothing to report. Act on it instead of assuming the slice is complete:
+
+- `depth.frontier`: the slice expands callees one level from each anchor. Each entry names an included function and the callees it calls that are **not** in the slice. If the bug or change could sit below that line, slice those callees next.
+- `unresolved`: calls the graph couldn't bind (untyped receivers such as pytest fixtures, factory-built instances, dynamic dispatch), each with up to 3 name-matched `candidates`. Candidates are hints, not edges: confirm by reading or slicing them.
+- `overloads`: the included overload and its siblings (Java `name#N`). If the call's argument types point at a sibling, slice that one.
+- `anchor_fallbacks`: an anchor that resolved to something much wider than asked, such as a `path:line` inside an anonymous JS `it()`/callback resolving to the whole module. Treat that slice as unfocused; re-anchor on the functions the callback calls.
+- `budget.dropped`: symbols cut by `--max-tokens`. Rerun with a larger budget or slice them separately.
+- `next`: up to 3 ready-to-run anchors that extend the slice toward the frontier and candidates. `more` counts list entries trimmed to fit.
+
+`--no-coverage` suppresses the block. Lazy `--root`/`--repo` mode keeps its own `coverage` object (`caller_discovery`, `tree_truncated`, `grep_note`) instead.
+
 ## Working with datagraph-slicer (code ↔ data links)
 
 `datagraph-slicer` is the sister tool for the warehouse side: dbt models, SQL, `DDL.csv`, Snowflake Semantic Views, and Cortex YAML. Use both when a task crosses the boundary between application code and the tables it reads or writes, such as renaming a column, changing a model's grain, or debugging a wrong number on a dashboard that app code also serves.
@@ -117,9 +132,10 @@ Anchors: `pkg.mod:qualname`, `pkg.mod:` (whole module), `path/file.py:qualname`,
 
 ## Limits (state them when you cite output)
 
-- Output is static evidence, not a verdict. Unresolved references do not prove absence; confirm with `grep`.
+- Output is static evidence, not a verdict. Unresolved references do not prove absence; confirm with `grep`. In `--db` mode the `coverage` block lists what the slice did not follow; say so when you cite a slice that has one.
 - In `slice --root` / `slice --repo` (lazy mode), only seed files, resolved imports/types, and grep-matched candidate callers within `--max-files` / `--max-hops` are indexed; check `coverage` (`caller_discovery`, `tree_truncated`, `grep_note`) in the output and never treat unexplored callers as absent. Remote `--repo` mode uses `gh` against `github.com` with SHA-1-verified `BlobCache` and skips `gh search code` on pinned non-default refs (since GitHub code search only indexes the default branch); prefer explicit `file:symbol` or `module:symbol` anchors with `--no-callers`.
 - `impact` follows resolved `CALLS` edges backward with explicit depth and caller-node bounds. Its witnesses show call reachability, not value flow or runtime execution. It reports unresolved `CALLS` references across the indexed snapshot as potential unknown boundaries, not linked to the selected anchor; excess boundary records are counted and a truncated walk is not a complete impact set.
+- `taint` has no alias analysis, approximates object fields and containers by their root name, treats decorators as pass-through and unresolved calls as passing every argument (and the receiver) to the result. It can over-report; read the path before acting.
 - `flow` is function-local. Calls are opaque. Aliases and implicit exceptions are not modelled.
 - `flow` models `try`/`except`/`finally`, `with`, `async with` and comprehensions conservatively. It refuses `await`, `yield`, lambdas, nested definitions and imports with a source location. Use `slice` for those.
 - `delta` never runs tests. Run them separately.

@@ -5,9 +5,10 @@
     "commits_scored": 8,
     "commits_skipped": 0,
     "mean_recall": 0.0,
+    "mean_recall_hinted": 0.375,
     "all_targets_found": 0,
     "mean_recall_by_name": 0.0,
-    "median_slice_tokens": 432,
+    "median_slice_tokens": 589,
     "max_tokens": 8000
   },
   "rows": [
@@ -24,6 +25,8 @@
       "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
+      "hinted": [],
+      "recall_hinted": 0.0,
       "slice_tokens": 255,
       "repo_tokens": 147193,
       "subject": "fix dev"
@@ -40,7 +43,11 @@
       "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
-      "slice_tokens": 478,
+      "hinted": [
+        "flask.app:Flask.run"
+      ],
+      "recall_hinted": 1.0,
+      "slice_tokens": 555,
       "repo_tokens": 147205,
       "subject": "Fix IPv6 server name parsing"
     },
@@ -57,7 +64,11 @@
       "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
-      "slice_tokens": 281,
+      "hinted": [
+        "flask.testing:FlaskClient.session_transaction"
+      ],
+      "recall_hinted": 1.0,
+      "slice_tokens": 566,
       "repo_tokens": 147187,
       "subject": "Fix IPv6 session transactions"
     },
@@ -78,7 +89,11 @@
       "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
-      "slice_tokens": 2582,
+      "hinted": [
+        "flask.sansio.app:App.add_url_rule"
+      ],
+      "recall_hinted": 1.0,
+      "slice_tokens": 2972,
       "repo_tokens": 146674,
       "subject": "fix provide_automatic_options override"
     },
@@ -96,7 +111,9 @@
       "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
-      "slice_tokens": 422,
+      "hinted": [],
+      "recall_hinted": 0.0,
+      "slice_tokens": 589,
       "repo_tokens": 142971,
       "subject": "push preserved contexts in correct order"
     },
@@ -112,7 +129,9 @@
       "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
-      "slice_tokens": 432,
+      "hinted": [],
+      "recall_hinted": 0.0,
+      "slice_tokens": 719,
       "repo_tokens": 143079,
       "subject": "secret key rotation: fix key list ordering"
     },
@@ -131,7 +150,9 @@
       "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
-      "slice_tokens": 1216,
+      "hinted": [],
+      "recall_hinted": 0.0,
+      "slice_tokens": 1531,
       "repo_tokens": 142831,
       "subject": "fix subdomain_matching=False behavior"
     },
@@ -147,7 +168,9 @@
       "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
-      "slice_tokens": 291,
+      "hinted": [],
+      "recall_hinted": 0.0,
+      "slice_tokens": 356,
       "repo_tokens": 139911,
       "subject": "fix super call in list comprehension"
     }

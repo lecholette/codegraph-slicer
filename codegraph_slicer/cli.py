@@ -16,6 +16,7 @@ import xml.sax.saxutils as _saxutils
 
 from codegraph_slicer import __version__
 from .ast_extractor import CodeGraphError, CodeGraphParseError, is_test_path
+from .coverage import coverage_markdown, coverage_xml_lines
 from .delta import compute_delta, project_delta_v2, summarize_delta
 from .flow import FlowBudgetExceeded, FlowQueryError, UnsupportedFlowError, compact_flow_result
 from .flow_query import query_flow
@@ -251,6 +252,11 @@ class _CoverageView:
             grep_note=str(raw.get("grep_note", "")),
             caller_discovery=str(raw.get("caller_discovery", "")),
         )
+
+
+def _is_slice_coverage(coverage) -> bool:
+    """True for the --db slice coverage block (codegraph_slicer.coverage), not lazy exploration coverage."""
+    return isinstance(coverage, dict) and "depth" in coverage and "mode" not in coverage
 
 
 def _xml_coverage(coverage: dict) -> list[str]:
@@ -559,7 +565,8 @@ def render_xml_report(result, *, hybrid=False):
 
     if "sections" in result:
         blocks = [f'<context tokens="{result.get("tokens", 0)}">']
-        if result.get("coverage"):
+        slice_coverage = result.get("coverage") if _is_slice_coverage(result.get("coverage")) else None
+        if result.get("coverage") and slice_coverage is None:
             blocks.extend(_xml_coverage(result["coverage"]))
         if result.get("data_contracts"):
             blocks.extend(_xml_data_contracts(result["data_contracts"]))
@@ -602,6 +609,8 @@ def render_xml_report(result, *, hybrid=False):
                 blocks.append(_xml_text(raw_text))
                 blocks.append("    </code_slice>")
             blocks.append(f"  </{section_name}>")
+        if slice_coverage:
+            blocks.extend(coverage_xml_lines(slice_coverage, _xml_attr))
         blocks.append("</context>")
         return "\n".join(blocks)
 
@@ -937,7 +946,8 @@ def render_markdown_report(result):
         )
     if "sections" in result:
         blocks = [f"Estimated context tokens: {result['tokens']}"]
-        if result.get("coverage"):
+        slice_coverage = result.get("coverage") if _is_slice_coverage(result.get("coverage")) else None
+        if result.get("coverage") and slice_coverage is None:
             blocks.append(_markdown_coverage(result["coverage"]))
         if result.get("data_contracts"):
             blocks.append(_markdown_data_contracts(result["data_contracts"]))
@@ -963,6 +973,8 @@ def render_markdown_report(result):
                 blocks.append(_map_markdown_item(item))
             if name == "target_implementations":
                 blocks.extend(omission_blocks)
+        if slice_coverage:
+            blocks.append(coverage_markdown(slice_coverage))
         return "\n\n".join(blocks)
     if "items" in result:
         mapped = {
@@ -1077,6 +1089,7 @@ def main(argv=None):
     slicing.add_argument("--dedup-session", action="store_true", help="compact repeated types and callers across slice calls in the same session")
     slicing.add_argument("--dedup-session-id", default=None, help="explicit session identifier for --dedup-session")
     slicing.add_argument("--contracts", action="store_true", help="annotate compressed method and callee stubs with @requires, @raises, and @mutates")
+    slicing.add_argument("--no-coverage", action="store_true", help="--db mode: omit the coverage block (slice depth, frontier, unresolved calls, overloads, anchor fallbacks)")
     impact = sub.add_parser(
         "impact",
         help="find bounded transitive callers over resolved call edges",
@@ -1451,6 +1464,7 @@ def main(argv=None):
                                 target_mode=args.target_mode,
                                 dedup_session=args.dedup_session_id or args.dedup_session,
                                 contracts=True if args.contracts else None,
+                                no_coverage=args.no_coverage,
                             )
                         except RequiredAnchorOverflow as full_overflow:
                             if not getattr(args, "outline_on_overflow", False):

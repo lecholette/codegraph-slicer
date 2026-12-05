@@ -104,9 +104,15 @@ def drop_container_anchors(db: Path, symbols: set[str]) -> set[str]:
     }
 
 
+OVERLOAD_SUFFIX_RE = re.compile(r"#\d+$")
+
+
 def base_name(symbol: str) -> str:
-    """Symbol without a Java-style overload suffix (`Foo.value#7` -> `Foo.value`)."""
-    return symbol.split("#", 1)[0]
+    """Symbol without a Java-style overload suffix (`Foo.value#7` -> `Foo.value`).
+
+    Only a terminal numeric suffix is an overload; JS private methods (`Box.#foo`) keep their name.
+    """
+    return OVERLOAD_SUFFIX_RE.sub("", symbol)
 
 
 def enclosing_symbols(db: Path, path: str, lines: set[int]) -> set[str]:
@@ -146,6 +152,30 @@ def slice_symbols(doc: dict) -> tuple[set[str], list[tuple[str, int, int]]]:
                 symbols.add(entry["symbol"])
             spans += [(m["path"], int(m["start"]), int(m["end"])) for m in SPAN_RE.finditer(entry.get("text") or "")]
     return symbols, spans
+
+
+def coverage_hints(doc: dict) -> set[str]:
+    """Symbol ids the slice's coverage block names as places to expand next.
+
+    Frontier callees, unresolved-call candidates, overload siblings, and `next` anchors.
+    These are hints the consuming model could follow, not slice content.
+    """
+    cov = doc.get("coverage") or {}
+    hints: set[str] = set()
+    for entry in (cov.get("depth") or {}).get("frontier") or []:
+        hints.update(entry.get("unexpanded_callees") or [])
+    for entry in cov.get("unresolved") or []:
+        hints.update(entry.get("candidates") or [])
+    for entry in cov.get("overloads") or []:
+        hints.update(entry.get("others") or [])
+    hints.update(cov.get("next") or [])
+    return hints
+
+
+def hinted_targets(targets: set[str], got: set[str], hints: set[str]) -> list[str]:
+    """Targets in the slice, or named by the coverage block exactly or by base name (no `#N`)."""
+    hint_names = {base_name(h) for h in hints}
+    return sorted(t for t in targets if t in got or t in hints or base_name(t) in hint_names)
 
 
 def evaluate(repo: Path, lang: str, sha: str, max_tokens: int, workdir: Path) -> dict:
@@ -192,6 +222,7 @@ def evaluate(repo: Path, lang: str, sha: str, max_tokens: int, workdir: Path) ->
         hit = sorted(target_syms & got)
         got_names = {base_name(g) for g in got}
         by_name = sorted(t for t in target_syms if base_name(t) in got_names)
+        hinted = hinted_targets(target_syms, got, coverage_hints(doc))
         repo_tokens = sum(len((tree / p).read_text(errors="replace")) // 4
                           for p in git(tree, "ls-files").splitlines() if p.endswith(exts))
         return {
@@ -202,6 +233,8 @@ def evaluate(repo: Path, lang: str, sha: str, max_tokens: int, workdir: Path) ->
             "found_by_name": by_name,
             "recall": round(len(hit) / len(target_syms), 3),
             "all_found": len(hit) == len(target_syms),
+            "hinted": hinted,
+            "recall_hinted": round(len(hinted) / len(target_syms), 3),
             "slice_tokens": doc.get("tokens"),
             "repo_tokens": repo_tokens,
         }
@@ -226,7 +259,7 @@ def main(argv: list[str] | None = None) -> int:
             row = evaluate(args.repo, args.lang, sha, args.max_tokens, workdir)
             row["subject"] = subject[:90]
             rows.append(row)
-            print(json.dumps({k: row.get(k) for k in ("sha", "recall", "slice_tokens", "error")}), flush=True)
+            print(json.dumps({k: row.get(k) for k in ("sha", "recall", "recall_hinted", "slice_tokens", "error")}), flush=True)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
     scored = [r for r in rows if "recall" in r]
@@ -236,6 +269,7 @@ def main(argv: list[str] | None = None) -> int:
         "commits_scored": len(scored),
         "commits_skipped": len(rows) - len(scored),
         "mean_recall": round(sum(r["recall"] for r in scored) / len(scored), 3) if scored else None,
+        "mean_recall_hinted": round(sum(r["recall_hinted"] for r in scored) / len(scored), 3) if scored else None,
         "all_targets_found": sum(r["all_found"] for r in scored),
         "mean_recall_by_name": round(sum(len(r["found_by_name"]) / len(r["targets"]) for r in scored) / len(scored), 3) if scored else None,
         "median_slice_tokens": sorted(r["slice_tokens"] for r in scored)[len(scored) // 2] if scored else None,
