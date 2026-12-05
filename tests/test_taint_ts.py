@@ -374,3 +374,53 @@ module.exports.handle = function (req, res) { helpers.sh("ls"); helpers.run("pwd
 """,
     }, spec="javascript").to_dict()
     assert report["findings"] == []
+
+
+def test_route_factory_nested_handler_reports_cwe_78(tmp_path):
+    report = _query(tmp_path, {
+        "a.ts": """import { execSync } from "child_process";
+export function h() { return (req: any, res: any) => { execSync("x " + req.query.c); }; }
+""",
+    }).to_dict()
+    assert _cwes(report) == ["CWE-78"]
+    assert report["findings"][0]["source"]["expr"] == "req.query.c"
+    assert report["findings"][0]["sink"]["call"] == "execSync"
+
+
+def test_destructured_handler_parameter_reports_cwe_78(tmp_path):
+    report = _query(tmp_path, {
+        "a.ts": """import { execSync } from "child_process";
+export const h = ({ query }: any, res: any) => { execSync("x " + query.c); };
+""",
+    }).to_dict()
+    assert _cwes(report) == ["CWE-78"]
+    assert report["findings"][0]["source"]["expr"] == "req.query"
+    assert report["findings"][0]["sink"]["call"] == "execSync"
+
+
+def test_callback_closure_sees_enclosing_taint(tmp_path):
+    report = _query(tmp_path, {
+        "a.ts": """import { execSync } from "child_process";
+export const h = (req: any, res: any) => { Promise.resolve(1).then(() => { execSync("x " + req.query.c); }); };
+""",
+    }).to_dict()
+    assert _cwes(report) == ["CWE-78"]
+    assert report["findings"][0]["source"]["expr"] == "req.query.c"
+
+
+def test_callback_parameter_is_clean_and_does_not_crash(tmp_path):
+    report = _query(tmp_path, {
+        "a.ts": """import { execSync } from "child_process";
+export const h = (req: any) => { Promise.resolve(req.query.c).then((x: any) => { execSync("x " + x); }); };
+""",
+    }).to_dict()
+    assert report["findings"] == []
+    assert report["stats"]["opaque_functions"] == 0
+
+
+def test_nested_callback_with_constant_argument_stays_safe(tmp_path):
+    report = _query(tmp_path, {
+        "a.ts": """[1].map((x) => execSync("ls"));
+""",
+    }).to_dict()
+    assert report["findings"] == []
