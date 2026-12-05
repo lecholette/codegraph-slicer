@@ -10,7 +10,7 @@ dispatch, no alias analysis, object fields are approximated by their root
 name, and unresolved calls are assumed to pass their arguments through.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .ast_extractor import CodeGraphError
 from .taint import (
@@ -240,6 +240,31 @@ def _param_slots(node):
     return slots
 
 
+def _parameter_nodes(node):
+    """Named parameter nodes of a function, in binding order."""
+    params = child_of_type(node, "formal_parameters")
+    if params is None:
+        single = child_of_type(node, "identifier")
+        return [single] if single is not None else []
+    return [parameter for parameter in params.children if parameter.is_named]
+
+
+def _object_pattern_param(parameter):
+    """The object pattern a parameter destructures, if any."""
+    if parameter is None:
+        return None
+    if parameter.type == "object_pattern":
+        return parameter
+    return child_of_type(parameter, "object_pattern")
+
+
+def _parameter_binding_names(node):
+    names = set()
+    for parameter in _parameter_nodes(node):
+        names.update(_pattern_names(parameter))
+    return names
+
+
 def _function_nodes(root):
     stack = [root]
     while stack:
@@ -279,10 +304,11 @@ class _TsFunctionAnalyzer:
     """Flow-insensitive taint propagation for one TS/JS function or module."""
 
     def __init__(self, spec, record, call_targets, callee_flows, symbols,
-                 param_names=None):
+                 param_names=None, *, nested=False):
         self.spec = spec
         self.record = record
         self.node = record.fn
+        self.nested = nested
         self.file = record.file
         self.symbol = record.qualname
         self.call_targets = call_targets
@@ -827,12 +853,95 @@ class _TsFunctionAnalyzer:
     def _seed_parameters(self):
         if self.record.kind == "module":
             return
+        source_names = self._seed_destructured_sources()
+        if self.nested:
+            # A nested function's own parameters start clean; only destructured
+            # request names are seeded (above) as sources.
+            return
         for index, slot in enumerate(_param_slots(self.node)):
             names = slot[1]
             step = Step(self.file, start_line(self.node), self.symbol, "param")
             path = FlowPath((step,), 0)
             for name in names:
+                if name in source_names:
+                    continue
                 self.env[name] = {("param", index): path}
+
+    def _seed_destructured_sources(self):
+        """Bind request-derived object destructuring names as sources.
+
+        ``({ query }: any) =>`` binds ``query`` to the source matched by the
+        synthetic chain ``req.query`` (or ``request.query``). The spec decides
+        which names qualify, so custom source patterns work without changes.
+        """
+        seeded = set()
+        for parameter in _parameter_nodes(self.node):
+            pattern = _object_pattern_param(parameter)
+            if pattern is None:
+                continue
+            for name in _pattern_names(pattern):
+                chain = self._destructured_source_chain(name)
+                if chain is None:
+                    continue
+                line = start_line(parameter)
+                origin = ("source", self.file, line, chain)
+                self.env[name] = {origin: FlowPath(
+                    (Step(self.file, line, self.symbol, "source"),), 0,
+                )}
+                seeded.add(name)
+        return seeded
+
+    def _destructured_source_chain(self, name):
+        for prefix in ("req", "request"):
+            chain = f"{prefix}.{name}"
+            if self._match_source_chain(chain) is not None:
+                return chain
+        return None
+
+    # -- nested closures -------------------------------------------------------
+
+    def _nested_function_nodes(self):
+        """Directly nested functions whose bodies belong to this closure."""
+        found = []
+        stack = list(reversed(self.node.children))
+        while stack:
+            current = stack.pop()
+            if current.type in CLASS_NODE_TYPES:
+                continue
+            if current.type in FUNCTION_NODE_TYPES:
+                if start_line(_declaration_root(current)) not in self.record.skip_lines:
+                    found.append(current)
+                continue
+            stack.extend(reversed(current.children))
+        return found
+
+    def _nested_analyzer(self, node):
+        record = replace(self.record, fn=node, line=start_line(node))
+        return type(self)(
+            self.spec, record, self.call_targets, self.callee_flows,
+            self.symbols, self.param_names, nested=True,
+        )
+
+    def _analyze_nested(self):
+        """Analyze nested closures, which read this function's taint env.
+
+        Each nested function runs in its own environment seeded from the
+        enclosing one minus names it rebinds as parameters, so its own
+        parameters start clean. Sink flows are recorded against the enclosing
+        symbol.
+        """
+        for node in self._nested_function_nodes():
+            child = self._nested_analyzer(node)
+            shadowed = _parameter_binding_names(node)
+            child.env = {
+                name: dict(origins)
+                for name, origins in self.env.items()
+                if name not in shadowed
+            }
+            child.run()
+            for origin, destinations in child.flows.items():
+                for destination, path in destinations.items():
+                    _merge_into(self.flows, origin, destination, path)
 
     def run(self):
         if self.node is None:
@@ -843,6 +952,8 @@ class _TsFunctionAnalyzer:
             self._eval_statements()
             if self._environment_key() == before:
                 break
+        if self.record.kind != "module":
+            self._analyze_nested()
         return self.flows
 
 
