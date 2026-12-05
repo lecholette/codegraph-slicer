@@ -26,6 +26,15 @@ from .slicer import slice_context as slice_context
 from .router import inspect_scale_structure as inspect_scale_structure
 from .router import route_prompt as route_prompt
 from .store import GraphStore as GraphStore
+from .taint import FunctionSummary as FunctionSummary
+from .taint import TaintProvider as TaintProvider
+from .taint import TaintReport as TaintReport
+from .taint import query_taint as query_taint
+from .taint import register_taint_provider as register_taint_provider
+from .taint import render_taint_markdown as render_taint_markdown
+from .taint_specs import DEFAULT_PYTHON_SPEC as DEFAULT_PYTHON_SPEC
+from .taint_specs import TaintSpecError as TaintSpecError
+from .taint_specs import load_spec as load_spec
 from .store import InvalidRevisionError as InvalidRevisionError
 
 __version__ = "0.3.20"
