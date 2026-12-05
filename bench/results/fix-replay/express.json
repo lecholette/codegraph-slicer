@@ -5,6 +5,7 @@
     "commits_scored": 0,
     "commits_skipped": 8,
     "mean_recall": null,
+    "mean_recall_hinted": null,
     "all_targets_found": 0,
     "mean_recall_by_name": null,
     "median_slice_tokens": null,

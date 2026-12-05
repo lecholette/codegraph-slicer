@@ -507,6 +507,8 @@ def lazy_slice_context(
             target_mode=target_mode,
             dedup_session=dedup_session,
             contracts=contracts,
+            # Lazy mode reports its own exploration coverage under the same key.
+            no_coverage=True,
         )
         result["coverage"] = coverage
         if wrapped is not None:

@@ -14,18 +14,29 @@ share of pre-fix source symbols the real fix went on to change that the slice su
 8,000 tokens; up to 8 commits per repo; anchors fall back to `path:line` when a test lives in an
 anonymous `it()`/`test()` callback; whole test classes are not used as anchors when a test method is.
 
-| repo | lang | scored | mean recall | recall by name | all targets found | median slice tokens |
+| repo | lang | scored | recall (in slice) | hinted (slice or `coverage`) | recall by name | median slice tokens |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| codegraph-slicer | Python | 8 | 0.44 | 0.44 | 2 | 1,591 |
-| flask | Python | 8 | 0.00 | 0.00 | 0 | 432 |
-| axios | JS | 5 (3 skipped) | 0.20 | 0.20 | 1 | 804 |
+| codegraph-slicer | Python | 8 | 0.45 | 0.55 | 0.45 | 2,055 |
+| flask | Python | 8 | 0.00 | 0.38 | 0.00 | 589 |
+| axios | JS | 5 (3 skipped) | 0.20 | 0.20 | 0.20 | 1,098 |
 | express | JS | 0 (8 skipped) | n/a | n/a | n/a | n/a |
-| ky | TS | 7 (1 skipped) | 0.00 | 0.00 | 0 | 2,668 |
-| gson | Java | 8 | 0.06 | 0.19 | 0 | 4,045 |
+| ky | TS | 7 (1 skipped) | 0.00 | 0.04 | 0.00 | 3,037 |
+| gson | Java | 8 | 0.06 | 0.19 | 0.19 | 4,493 |
+
+"Hinted" counts a target the fix changed if it is in the slice or named anywhere in the slice's
+`coverage` block (frontier callee, unresolved-call candidate, overload sibling, `next`). It measures
+whether the model is told where to look next, not whether the slice already holds the code. Token
+counts include the coverage block. Before the block existed, recall was 0.44 / 0.00 / 0.20 / n/a /
+0.00 / 0.06 at 1,591 / 432 / 804 / n/a / 2,668 / 4,045 median tokens.
 
 "Recall by name" ignores Java overload suffixes (`value#7` vs `value`). Raw rows: `results/fix-replay/`.
 
 ### Discovery gaps, with the evidence for each
+
+The `coverage` block does not close these gaps; it names them in the output so the model can act.
+Gaps 1, 2 and 4 now show up as `depth.frontier`, `unresolved` candidates and `overloads`; gap 3 shows
+up as an `anchor_fallbacks` entry. Gaps 5 and 6 are still silent.
+
 1. **One call level down, no deeper.** In `--db` mode the slice adds the anchor's direct callees
    only; `--max-hops` applies to lazy `--root` mode. gson's BOM fix lives in `JsonReader.fillBuffer`,
    two calls below the test; the slice is the same 7 symbols at any hop setting with a 30K budget

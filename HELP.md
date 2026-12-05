@@ -323,6 +323,29 @@ If the required definitions exceed `--max-tokens`, the command exits `2` with
 `RequiredAnchorOverflow` and prints a `rerun:` line on stderr carrying the
 smallest admitting `--max-tokens`; run that command as printed.
 
+#### Coverage block
+
+With `--db`, the result ends with a `coverage` block whenever the slice
+stopped short of something (JSON key `coverage`; a trailing section in
+markdown, xml and hybrid). It is omitted when there is nothing to report.
+
+| field | meaning |
+| --- | --- |
+| `depth` | `callee_levels` expanded (1) and `frontier`: included symbols with `unexpanded_callees` |
+| `unresolved` | `{from, line, call, candidates}`: calls with no resolved target; up to 3 name-matched candidates, ranked same file, then module prefix, then shortest |
+| `overloads` | `{included, others}`: Java overload siblings (`name#N`) of an included symbol |
+| `anchor_fallbacks` | `{anchor, resolved, reason}`: a `path:line` anchor resolved to a module or a span over 200 lines |
+| `budget.dropped` | symbols cut by `--max-tokens` |
+| `next` | up to 3 anchors to slice next |
+| `more` | counts of list entries trimmed to fit |
+
+The block is counted inside `--max-tokens` and capped at 600 tokens. At
+`--max-tokens 2000` or more, `min(400, 8%)` of the budget is reserved for it
+out of optional callers and callees, so a slice that fills its budget still
+carries it; required anchor content is never reduced for it. Candidates are
+name matches, not resolved edges. `--no-coverage` omits the block. Lazy
+`--root`/`--repo` mode keeps its own `coverage` object instead.
+
 Next, inspect the returned sections; if the anchor is unknown, choose an
 indexed symbol or module from the map/database.
 

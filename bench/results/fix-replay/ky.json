@@ -5,9 +5,10 @@
     "commits_scored": 7,
     "commits_skipped": 1,
     "mean_recall": 0.0,
+    "mean_recall_hinted": 0.036,
     "all_targets_found": 0,
     "mean_recall_by_name": 0.0,
-    "median_slice_tokens": 2668,
+    "median_slice_tokens": 3037,
     "max_tokens": 8000
   },
   "rows": [
@@ -31,7 +32,11 @@
       "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
-      "slice_tokens": 7292,
+      "hinted": [
+        "source.core.Ky:Ky.create"
+      ],
+      "recall_hinted": 0.25,
+      "slice_tokens": 7424,
       "repo_tokens": 225081,
       "subject": "Fix docs"
     },
@@ -51,7 +56,9 @@
       "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
-      "slice_tokens": 2668,
+      "hinted": [],
+      "recall_hinted": 0.0,
+      "slice_tokens": 3037,
       "repo_tokens": 201007,
       "subject": "Skip a needless request rebuild, report an unknown total as zero, and fix two stale tests"
     },
@@ -67,7 +74,9 @@
       "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
-      "slice_tokens": 483,
+      "hinted": [],
+      "recall_hinted": 0.0,
+      "slice_tokens": 596,
       "repo_tokens": 164397,
       "subject": "Fix bytes shortcut return type for Blob and Response compatibility"
     },
@@ -85,7 +94,9 @@
       "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
-      "slice_tokens": 1007,
+      "hinted": [],
+      "recall_hinted": 0.0,
+      "slice_tokens": 1201,
       "repo_tokens": 160979,
       "subject": "Handle unsupported streaming uploads gracefully"
     },
@@ -101,7 +112,9 @@
       "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
-      "slice_tokens": 928,
+      "hinted": [],
+      "recall_hinted": 0.0,
+      "slice_tokens": 1175,
       "repo_tokens": 160209,
       "subject": "Fix stale array entries when merging JSON objects"
     },
@@ -117,7 +130,9 @@
       "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
-      "slice_tokens": 6119,
+      "hinted": [],
+      "recall_hinted": 0.0,
+      "slice_tokens": 6282,
       "repo_tokens": 159977,
       "subject": "Fix UTF-8 decoding of JSON error responses"
     },
@@ -136,7 +151,9 @@
       "found_by_name": [],
       "recall": 0.0,
       "all_found": false,
-      "slice_tokens": 6307,
+      "hinted": [],
+      "recall_hinted": 0.0,
+      "slice_tokens": 6703,
       "repo_tokens": 159756,
       "subject": "Fix retry abort propagation and uploads without request stream support"
     }

@@ -19,6 +19,7 @@ from .ast_extractor import (
     is_test_path,
 )
 from .data_contracts import extract_slice_data_contracts
+from .coverage import MAX_COVERAGE_TOKENS, MIN_COVERAGE_TOKENS, collect_coverage, fit_coverage
 from .treesitter_support import node_text, parser_for, scoped_descendants
 from .csharp_extractor import _CS_TYPE_NODES
 from .ts_extractor import _TS_FUNCTION_NODES, _TS_TYPE_NODES
@@ -2063,18 +2064,23 @@ def _expand_comma_anchors(anchors) -> list[str]:
     return [p.strip() for raw in anchors for p in str(raw).split(",") if p.strip()]
 
 
-def _resolve_anchor_batch_with_status(store, anchors) -> tuple[dict, list[str]]:
+def _resolve_anchor_batch_with_status(store, anchors, resolved=None) -> tuple[dict, list[str]]:
     norm_anchors = _expand_comma_anchors(anchors)
     chosen = {}
     unresolved: list[str] = []
     first_err = None
     for a in norm_anchors:
         try:
-            _record_resolved_anchor(store, chosen, _anchor(store, a), a)
+            row = _anchor(store, a)
+            if resolved is not None:
+                resolved[a] = row
+            _record_resolved_anchor(store, chosen, row, a)
         except AnchorNotFoundError as exc:
             first_err = first_err or exc
             fb = len(norm_anchors) > 1 and _resolve_batch_method_fallback(store, a)
             if fb:
+                if resolved is not None:
+                    resolved[a] = fb
                 _record_resolved_anchor(store, chosen, fb, a)
             else:
                 unresolved.append(_format_unresolved_anchor_with_hint(store, a))
@@ -2088,10 +2094,59 @@ def _resolve_anchor_batch(store, anchors) -> dict:
     return chosen
 
 
+def _resolve_anchor_batch_with_details(store, anchors) -> tuple[dict, list[str], dict]:
+    resolved: dict[str, dict] = {}
+    chosen, unresolved = _resolve_anchor_batch_with_status(store, anchors, resolved)
+    return chosen, unresolved, resolved
+
+
+def _attach_coverage(payload, *, coverage_record, max_tokens, render_estimator):
+    """Return ``payload`` plus a coverage block that fits in the budget the slice left unused.
+
+    The unused budget includes any reservation held back during selection
+    (``_coverage_reserve``). The block is re-measured with the caller's render estimator
+    and shrunk until the rendered total is within ``max_tokens``; if even the minimal
+    block won't fit, the payload is returned unchanged.
+    """
+    budget = min(MAX_COVERAGE_TOKENS, max_tokens - payload["tokens"])
+    while budget >= MIN_COVERAGE_TOKENS:
+        block = fit_coverage(coverage_record, budget)
+        if not block:
+            return payload
+        candidate = _with_output_tokens({**payload, "coverage": block}, render_estimator)
+        if candidate["tokens"] <= max_tokens:
+            return candidate
+        budget -= max(candidate["tokens"] - max_tokens, MIN_COVERAGE_TOKENS // 2)
+    return payload
+
+
+_COVERAGE_RESERVE_MIN_BUDGET = 2000
+_COVERAGE_RESERVE_CAP = 400
+_COVERAGE_RESERVE_FRACTION = 0.08
+
+
+def _coverage_reserve(max_tokens: int, no_coverage: bool) -> int:
+    """Tokens held back from slice selection so a budget-filling slice can still say where it stopped."""
+    if no_coverage or max_tokens < _COVERAGE_RESERVE_MIN_BUDGET:
+        return 0
+    return min(_COVERAGE_RESERVE_CAP, int(max_tokens * _COVERAGE_RESERVE_FRACTION))
+
+
+def _reserving_estimator(render_estimator, reserve: int):
+    """Estimator that charges ``reserve`` extra tokens, so selection fits in ``max_tokens - reserve``."""
+    if not reserve:
+        return render_estimator
+    if render_estimator is None:
+        return lambda candidate: rendered_tokens(
+            json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))
+        ) + reserve
+    return lambda candidate: render_estimator(candidate) + reserve
+
+
 def slice_context(
     store, anchors, max_tokens=8000, include_callee_bodies=False, *,
     render_estimator=None, database=None, target_mode="full", dedup_session=False,
-    contracts: bool | None = None,
+    contracts: bool | None = None, no_coverage: bool = False,
 ):
     from .contracts import is_contracts_enabled
 
@@ -2106,33 +2161,39 @@ def slice_context(
     if not anchors:
         raise AnchorNotFoundError("at least one anchor is required")
     use_contracts = is_contracts_enabled(contracts)
+    reserve = _coverage_reserve(max_tokens, no_coverage)
+
+    def run(contracts_flag: bool, coverage_reserve: int):
+        return _slice_context_in_snapshot(
+            store,
+            anchors,
+            max_tokens=max_tokens,
+            include_callee_bodies=include_callee_bodies,
+            render_estimator=render_estimator,
+            database=database,
+            target_mode=target_mode,
+            dedup_session=dedup_session,
+            contracts=contracts_flag,
+            no_coverage=no_coverage,
+            coverage_reserve=coverage_reserve,
+        )
+
+    def attempt(contracts_flag: bool):
+        if reserve:
+            try:
+                return run(contracts_flag, reserve)
+            except RequiredAnchorOverflow:
+                # Required content needs the reservation: fall back to leftover-only coverage.
+                pass
+        return run(contracts_flag, 0)
+
     with store.read_snapshot():
         try:
-            return _slice_context_in_snapshot(
-                store,
-                anchors,
-                max_tokens=max_tokens,
-                include_callee_bodies=include_callee_bodies,
-                render_estimator=render_estimator,
-                database=database,
-                target_mode=target_mode,
-                dedup_session=dedup_session,
-                contracts=use_contracts,
-            )
+            return attempt(use_contracts)
         except RequiredAnchorOverflow:
             if not use_contracts:
                 raise
-            return _slice_context_in_snapshot(
-                store,
-                anchors,
-                max_tokens=max_tokens,
-                include_callee_bodies=include_callee_bodies,
-                render_estimator=render_estimator,
-                database=database,
-                target_mode=target_mode,
-                dedup_session=dedup_session,
-                contracts=False,
-            )
+            return attempt(False)
 
 
 def _condense_depth2_types_to_signatures(
@@ -2455,8 +2516,15 @@ def _slice_context_in_snapshot(
     dedup_session=False,
     contracts: bool = False,
     _probing_overflow: bool = False,
+    no_coverage: bool = False,
+    coverage_reserve: int = 0,
 ):
-    chosen, unresolved_anchors = _resolve_anchor_batch_with_status(store, anchors)
+    # Selection is judged with the reservation charged; the returned payload is re-measured
+    # with the caller's estimator in finish().
+    fit_estimator = _reserving_estimator(render_estimator, coverage_reserve)
+    chosen, unresolved_anchors, resolved_anchors = _resolve_anchor_batch_with_details(
+        store, anchors
+    )
     sections = {
         name: []
         for name in (
@@ -2486,6 +2554,7 @@ def _slice_context_in_snapshot(
     target_self_attrs: set[str] = set()
     enclosing_py_classes: set[str] = set()
     max_type_depth = 2 if len(chosen) > 1 else 3
+    anchor_call_seeds: set[str] = set()
     for sid, row in sorted(chosen.items()):
         sections["target_implementations"].append(
             _build_target_entry(store, row, chosen, max_tokens, emitted_headers, target_mode)
@@ -2535,6 +2604,7 @@ def _slice_context_in_snapshot(
                     d = int(related["type_depth"])
                     type_depths[tsid] = min(type_depths.get(tsid, d), d)
         caller_seeds, callee_seeds = _collect_class_call_seeds(store, sid, row)
+        anchor_call_seeds.update(callee_seeds)
         for c_seed in caller_seeds:
             for related in store.rows(
                 """SELECT s.*, e.line AS call_line FROM symbols s JOIN edges e
@@ -2693,7 +2763,7 @@ def _slice_context_in_snapshot(
                 db_arg = shlex.quote(str(database)) if database is not None else "GRAPH"
                 notes.append(f"Body summarized: {sid} ({size} tokens); fetch with codegraph-slicer slice --db {db_arg} {shlex.quote(sid)} --include-callee-bodies --snapshot --max-tokens {size * 2}")
             payload["retrieve_details"] = "; ".join(notes) or "rerun with --max-tokens N"
-        return _with_output_tokens(payload, render_estimator)
+        return _with_output_tokens(payload, fit_estimator)
 
     for sid in auto_summarize_ids:
         sections["types_and_schemas"] = [
@@ -2777,11 +2847,37 @@ def _slice_context_in_snapshot(
         _stage_session_dedup(sections, base_seen) if cache_path is not None else (set(), {})
     )
     auto_summarize_ids.update(deduped_ids)
+    def finish(payload):
+        if coverage_reserve:
+            payload = _with_output_tokens(payload, render_estimator)
+        if no_coverage or _probing_overflow:
+            return payload
+        if min(MAX_COVERAGE_TOKENS, max_tokens - payload["tokens"]) < MIN_COVERAGE_TOKENS:
+            return payload
+        record = collect_coverage(
+            store,
+            anchor_rows=resolved_anchors,
+            chosen=chosen,
+            sections=payload["sections"],
+            callers=callers,
+            callees=callees,
+            types=types,
+            call_seeds=anchor_call_seeds,
+        )
+        if record.is_empty():
+            return payload
+        return _attach_coverage(
+            payload,
+            coverage_record=record,
+            max_tokens=max_tokens,
+            render_estimator=render_estimator,
+        )
+
     complete = result()
     if complete["tokens"] <= max_tokens:
         if not _probing_overflow:
             _commit_session_dedup(cache_path, sess_scope, all_sessions, staged_seen)
-        return complete
+        return finish(complete)
     for sid, summary in summaries.items():
         if sid in auto_summarize_ids:
             continue
@@ -2802,7 +2898,7 @@ def _slice_context_in_snapshot(
     if complete["tokens"] <= max_tokens:
         if not _probing_overflow:
             _commit_session_dedup(cache_path, sess_scope, all_sessions, staged_seen)
-        return complete
+        return finish(complete)
     sections["types_and_schemas"] = [
         pre_dedup_map[entry["symbol"]] if entry["symbol"] in deduped_ids else entry
         for entry in sections["types_and_schemas"]
@@ -2814,6 +2910,14 @@ def _slice_context_in_snapshot(
     ):
         omitted_detail_limit = 2
     required = result()
+    if coverage_reserve and required["tokens"] > (
+        int(max_tokens * 0.72)
+        if len(chosen) > 1 and (callers or callees) and max_tokens >= 2000
+        else max_tokens
+    ):
+        # The reservation may only displace optional callers/callees, never condense the
+        # anchors' own bodies or their types; slice_context retries without it.
+        raise RequiredAnchorOverflow("coverage reservation does not fit beside required definitions")
     if required["tokens"] > max_tokens and compact_summaries:
         for sid, c_summary in compact_summaries.items():
             if sid in deduped_ids:
@@ -2860,7 +2964,7 @@ def _slice_context_in_snapshot(
     if required["tokens"] > max_tokens:
         needed_budget = (
             required["tokens"]
-            if _probing_overflow
+            if _probing_overflow or coverage_reserve
             else _verified_overflow_budget(
                 store,
                 anchors,
@@ -2908,7 +3012,7 @@ def _slice_context_in_snapshot(
     if final["tokens"] > max_tokens:
         needed_budget = (
             final["tokens"]
-            if _probing_overflow
+            if _probing_overflow or coverage_reserve
             else _verified_overflow_budget(
                 store,
                 anchors,
@@ -2926,4 +3030,4 @@ def _slice_context_in_snapshot(
         )
     if not _probing_overflow:
         _commit_session_dedup(cache_path, sess_scope, all_sessions, final_seen)
-    return final
+    return finish(final)

@@ -37,4 +37,4 @@ from .taint_specs import TaintSpecError as TaintSpecError
 from .taint_specs import load_spec as load_spec
 from .store import InvalidRevisionError as InvalidRevisionError
 
-__version__ = "0.3.20"
+__version__ = "0.4.0"
