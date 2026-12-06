@@ -133,10 +133,13 @@ def enclosing_symbols(db: Path, path: str, lines: set[int]) -> set[str]:
     return found
 
 
+EXTRA_SLICE_ARGS: list[str] = []
+
+
 def run_slice(db: Path, anchors: list[str], max_tokens: int) -> dict:
     out = subprocess.run(
         [sys.executable, "-m", "codegraph_slicer", "slice", "--db", str(db), "--format", "json",
-         "--max-tokens", str(max_tokens), *anchors],
+         "--max-tokens", str(max_tokens), *EXTRA_SLICE_ARGS, *anchors],
         capture_output=True, text=True, timeout=300,
     )
     if out.returncode != 0:
@@ -154,10 +157,24 @@ def slice_symbols(doc: dict) -> tuple[set[str], list[tuple[str, int, int]]]:
     return symbols, spans
 
 
+def section_breakdown(doc: dict, targets: set[str]) -> tuple[dict, dict, int]:
+    """Approximate tokens per section (chars / 4), which section holds each found target,
+    and the coverage block's size."""
+    tokens, where = {}, {}
+    for name, entries in (doc.get("sections") or {}).items():
+        tokens[name] = sum(len(e.get("text") or "") for e in entries or []) // 4
+        for e in entries or []:
+            if e.get("symbol") in targets:
+                where.setdefault(e["symbol"], name)
+    cov = doc.get("coverage")
+    return tokens, where, (len(json.dumps(cov)) // 4 if cov else 0)
+
+
 def coverage_hints(doc: dict) -> set[str]:
     """Symbol ids the slice's coverage block names as places to expand next.
 
-    Frontier callees, unresolved-call candidates, overload siblings, and `next` anchors.
+    Frontier callees, unresolved-call candidates, overload siblings, `next` anchors, and
+    `budget.dropped` symbols (cut for the token budget; the model is told they exist).
     These are hints the consuming model could follow, not slice content.
     """
     cov = doc.get("coverage") or {}
@@ -169,6 +186,7 @@ def coverage_hints(doc: dict) -> set[str]:
     for entry in cov.get("overloads") or []:
         hints.update(entry.get("others") or [])
     hints.update(cov.get("next") or [])
+    hints.update((cov.get("budget") or {}).get("dropped") or [])
     return hints
 
 
@@ -223,6 +241,7 @@ def evaluate(repo: Path, lang: str, sha: str, max_tokens: int, workdir: Path) ->
         got_names = {base_name(g) for g in got}
         by_name = sorted(t for t in target_syms if base_name(t) in got_names)
         hinted = hinted_targets(target_syms, got, coverage_hints(doc))
+        sec_tokens, hit_sections, cov_tokens = section_breakdown(doc, target_syms)
         repo_tokens = sum(len((tree / p).read_text(errors="replace")) // 4
                           for p in git(tree, "ls-files").splitlines() if p.endswith(exts))
         return {
@@ -236,6 +255,9 @@ def evaluate(repo: Path, lang: str, sha: str, max_tokens: int, workdir: Path) ->
             "hinted": hinted,
             "recall_hinted": round(len(hinted) / len(target_syms), 3),
             "slice_tokens": doc.get("tokens"),
+            "section_tokens": sec_tokens,
+            "hit_sections": hit_sections,
+            "coverage_tokens": cov_tokens,
             "repo_tokens": repo_tokens,
         }
     finally:
@@ -250,7 +272,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--scan", type=int, default=600, help="how many recent commits to scan for fixes")
     ap.add_argument("--max-tokens", type=int, default=8000)
     ap.add_argument("--out", type=Path)
+    ap.add_argument("--slice-arg", action="append", default=[], help="extra arg passed to `slice` (repeatable)")
     args = ap.parse_args(argv)
+    EXTRA_SLICE_ARGS[:] = args.slice_arg
 
     workdir = Path(tempfile.mkdtemp(prefix="fixctx-"))
     rows = []

@@ -2335,6 +2335,43 @@ def _cap_field_readers_share(sections, result_fn, required, max_tokens, has_opti
     return result_fn() if changed else required
 
 
+# Types are shape context. A near type (depth 1: one the anchor or its class uses directly)
+# shows the fields and methods a fix touches; a far type (depth >= 2: a type of a type) is
+# mostly useful as a name and a location. Far types reached through a widely used class can
+# fill the budget even when the slice fits: a test class holding a facade-typed field pulls in
+# the facade's ~15 collaborator types, documented interfaces in full, ~4,800 tokens. Above
+# this share of max_tokens, far types are cut to their declaration line (deepest, then largest
+# first) until the section fits; near types keep their form, and coverage lists what was cut
+# (``budget.condensed``). Same share as field readers: together these two kinds of support
+# context stay under half the budget, leaving the rest for anchors, callers/callees and coverage.
+_TYPES_BUDGET_SHARE = 0.25
+
+
+def _cap_far_types_share(sections, types, type_depths, item_fn, max_tokens) -> set[str]:
+    """Cut far (depth >= 2) types to signatures until the types section fits its share."""
+    entries = sections.get("types_and_schemas", [])
+    cap = int(max_tokens * _TYPES_BUDGET_SHARE)
+    total = sum(tokens_for_length(len(e["text"])) for e in entries)
+    if total <= cap:
+        return set()
+    far = sorted(
+        (e for e in entries if e["symbol"] in types and type_depths.get(e["symbol"], 1) > 1),
+        key=lambda e: (-type_depths[e["symbol"]], -len(e["text"]), e["symbol"]),
+    )
+    cut: dict[str, dict] = {}
+    for entry in far:
+        if total <= cap:
+            break
+        sig = item_fn(types[entry["symbol"]], False)
+        if len(sig["text"]) >= len(entry["text"]):
+            continue
+        total -= tokens_for_length(len(entry["text"])) - tokens_for_length(len(sig["text"]))
+        cut[entry["symbol"]] = sig
+    if cut:
+        sections["types_and_schemas"] = [cut.get(e["symbol"], e) for e in entries]
+    return set(cut)
+
+
 def _drop_field_readers_for_budget(sections, result_fn, required, max_tokens):
     """Last resort: drop whole reader groups only after compaction cannot fit."""
     entries = sorted(
@@ -2802,6 +2839,7 @@ def _slice_context_in_snapshot(
             compact_summaries[sid] if entry["symbol"] == sid else entry
             for entry in sections["types_and_schemas"]
         ]
+    share_condensed = _cap_far_types_share(sections, types, type_depths, item, max_tokens)
     def _should_include_callee_body(cand_row) -> bool:
         sym = IndexedSymbol.from_row(cand_row)
         if include_callee_bodies:
@@ -2900,6 +2938,13 @@ def _slice_context_in_snapshot(
                 for e in payload["sections"].get("field_readers", [])
                 if e["text"] != full_reader_text.get(e["symbol"], e["text"])
             ],
+            condensed_types=[
+                e["symbol"]
+                for e in payload["sections"].get("types_and_schemas", [])
+                if e["symbol"] in types
+                and len(types[e["symbol"]]["body"]) > len(types[e["symbol"]]["signature"])
+                and e["text"] == item(types[e["symbol"]], False)["text"]
+            ],
         )
         if record.is_empty():
             return payload
@@ -2959,7 +3004,7 @@ def _slice_context_in_snapshot(
         raise RequiredAnchorOverflow("coverage reservation does not fit beside required definitions")
     if required["tokens"] > max_tokens and compact_summaries:
         for sid, c_summary in compact_summaries.items():
-            if sid in deduped_ids:
+            if sid in deduped_ids or sid in share_condensed:
                 continue
             sections["types_and_schemas"] = [
                 c_summary if entry["symbol"] == sid else entry

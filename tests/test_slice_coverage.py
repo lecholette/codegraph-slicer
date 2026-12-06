@@ -224,10 +224,11 @@ def test_bench_hinted_recall_counts_slice_and_coverage_hints():
             "unresolved": [{"from": "m:a", "line": 3, "call": "x.run", "candidates": ["m:Foo.run"]}],
             "overloads": [{"included": "m:W.value", "others": ["m:W.value#2"]}],
             "next": ["m:d"],
+            "budget": {"dropped": ["m:Big"], "compacted": ["m:Field.x"]},
         }
     }
     hints = bench.coverage_hints(doc)
-    assert hints == {"m:c", "m:Foo.run", "m:W.value#2", "m:d"}
+    assert hints == {"m:c", "m:Foo.run", "m:W.value#2", "m:d", "m:Big"}
     targets = {"m:a", "m:c", "m:Foo.run", "m:W.value#9", "m:d", "m:zzz"}
     assert bench.hinted_targets(targets, {"m:a"}, hints) == ["m:Foo.run", "m:W.value#9", "m:a", "m:c", "m:d"]
     assert bench.coverage_hints({}) == set()
