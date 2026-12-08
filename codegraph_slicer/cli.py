@@ -998,6 +998,59 @@ def render_markdown_report(result):
     )
 
 
+_PREFLIGHT_SKIP_DIRS = frozenset({
+    ".git", "node_modules", "target", "build", "dist", "out", ".gradle",
+    ".next", ".venv", "venv", "__pycache__", "vendor", ".idea", ".codegraph",
+})
+_PREFLIGHT_EXTS = frozenset({
+    ".py", ".java", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".cs", ".go", ".rs",
+})
+
+
+def _count_preflight_sources(targets: list[Path], limit: int) -> int:
+    count = 0
+    for target in targets:
+        if target.is_file():
+            count += 1
+        elif target.is_dir():
+            for _dirpath, dirnames, filenames in os.walk(target):
+                dirnames[:] = [
+                    d for d in dirnames if not d.startswith(".") and d not in _PREFLIGHT_SKIP_DIRS
+                ]
+                count += sum(1 for fn in filenames if Path(fn).suffix in _PREFLIGHT_EXTS)
+                if count >= limit:
+                    return count
+        if count >= limit:
+            return count
+    return count
+
+
+def _check_large_sync_preflight(root: str, scopes: list[str] | None, limit: int = 5000) -> None:
+    root_path = Path(root)
+    targets = [root_path / s for s in scopes] if scopes else [root_path]
+    if _count_preflight_sources(targets, limit) < limit:
+        return
+    scope_desc = f" (scope={','.join(scopes)})" if scopes else ""
+    raise CodeGraphError(
+        f"workspace{scope_desc} has >= {limit} source files; refusing slow full sync without --allow-large-sync.\n"
+        "hint: use lazy slicing directly: codegraph-slicer slice --root . --outline-on-overflow --max-tokens 8000 --format xml <path:Class.method>\n"
+        "hint: or pass a narrower leaf package --scope <dir>, or --allow-large-sync to build a full DB"
+    )
+
+
+def _sync_skip_unparseable(args) -> bool:
+    if args.revision is None and not getattr(args, "allow_large_sync", False):
+        _check_large_sync_preflight(args.root, args.scope)
+    return bool(args.skip_unparseable or not getattr(args, "strict", False))
+
+
+def _append_sync_parse_hint(hints: list[str], args) -> None:
+    if args.cmd == "sync":
+        hints.append(
+            "hint: on large monorepos without a pre-built DB, prefer 'codegraph-slicer slice --root . <file:symbol> --outline-on-overflow --format xml' or re-run sync with --scope <dir> --skip-unparseable"
+        )
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="codegraph-slicer",
@@ -1031,7 +1084,9 @@ def main(argv=None):
     sync.add_argument("root", help="workspace directory or Git repository")
     sync.add_argument("--db", "--database", dest="db", required=True, help="SQLite database to create or replace")
     sync.add_argument("--revision", help="Git revision to index instead of workspace files (default: workspace)")
-    sync.add_argument("--skip-unparseable", action="store_true", help="skip source files that fail syntax parsing instead of aborting")
+    sync.add_argument("--skip-unparseable", action="store_true", help="skip source files that fail syntax parsing (now default unless --strict)")
+    sync.add_argument("--strict", action="store_true", help="abort sync on syntax parse errors instead of warning and skipping")
+    sync.add_argument("--allow-large-sync", action="store_true", help="allow full sync of >= 5,000 source files instead of fast-failing toward slice --root")
     sync.add_argument("--scope", action="append", default=None, help="repo-relative directory or file to index (repeatable)")
     mapping = sub.add_parser(
         "map",
@@ -1372,10 +1427,11 @@ def main(argv=None):
                     stack.enter_context(store.read_snapshot())
                 opening_db = False
                 if args.cmd == "sync":
+                    skip_unparseable = _sync_skip_unparseable(args)
                     result = sync_atomically(args.db, lambda store: (
-                        store.sync_git_tree(args.root, args.revision, skip_unparseable=args.skip_unparseable, scope=args.scope)
+                        store.sync_git_tree(args.root, args.revision, skip_unparseable=skip_unparseable, scope=args.scope)
                         if args.revision is not None
-                        else store.sync_workspace(args.root, skip_unparseable=args.skip_unparseable, scope=args.scope)
+                        else store.sync_workspace(args.root, skip_unparseable=skip_unparseable, scope=args.scope)
                     ))
                 elif args.cmd == "map":
                     if not args.snapshot:
@@ -1515,6 +1571,7 @@ def main(argv=None):
             hints.append(
                 "hint: re-run sync with --skip-unparseable to skip legacy or unparseable files"
             )
+            _append_sync_parse_hint(hints, args)
         elif isinstance(exc, AnchorNotFoundError):
             exact_leaf = getattr(exc, "exact_leaf_match", "")
             missing_sym = getattr(exc, "missing_symbol_name", "")
