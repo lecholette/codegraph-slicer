@@ -23,34 +23,35 @@ Whenever `codegraph-slicer` is on `PATH` (`command -v codegraph-slicer`) and you
 ## Quick Start
 
 ```bash
-# 1. Index the local workspace into a temp SQLite DB (or existing .codegraph/graph.sqlite)
-GRAPH="${CODEGRAPH_DB:-$(mktemp -d)/graph.sqlite}"
-codegraph-slicer sync . --db "$GRAPH"
+# Option A — Huge unindexed monorepos (10k+ files, no upfront sync): target-seeded lazy slice (~1-2s)
+# Always pass --outline-on-overflow so large classes fall back to a signature outline instead of failing.
+codegraph-slicer slice --root . --outline-on-overflow --max-tokens 8000 --format xml \
+  path/to/FileA.ext:ClassA.methodA
 
-# 2. Orient & check scale/monolith routing before reading source files
+# Option B — Standard repos (or existing .codegraph/graph.sqlite): index once, then map & slice
+GRAPH="${CODEGRAPH_DB:-$(mktemp -d)/graph.sqlite}"
+codegraph-slicer sync . --skip-unparseable --db "$GRAPH"   # on monorepos, add --scope <dir>
+
 codegraph-slicer map --db "$GRAPH" --recommend-workflow --format markdown
 
-# 3. When bypass_slicer is false, front-load one batched XML slice for 3–8 target anchors
-codegraph-slicer slice --snapshot --db "$GRAPH" --max-tokens 8000 --format xml \
+codegraph-slicer slice --snapshot --db "$GRAPH" --outline-on-overflow --max-tokens 8000 --format xml \
   path/to/FileA.ext:ClassA.methodA \
   path/to/FileB.ext:ClassB
 
-# Or on huge unindexed monorepos (no upfront sync): target-seeded lazy slice (~1-2s)
-codegraph-slicer slice --root . --max-tokens 8000 --format xml \
-  path/to/FileA.ext:ClassA.methodA
-
-# Or remotely from GitHub via gh CLI (cached locally, no git clone needed)
-codegraph-slicer slice --repo owner/name --ref main --no-callers --max-tokens 8000 --format xml \
+# Option C — Remotely from GitHub via gh CLI (cached locally, no git clone needed)
+codegraph-slicer slice --repo owner/name --ref main --no-callers --outline-on-overflow --max-tokens 8000 --format xml \
   path/to/FileA.ext:ClassA.methodA
 ```
+
+> **Monorepo Rule:** On large monorepos (`>= 5,000` files) without an existing `.codegraph/graph.sqlite`, **never run `sync .` or a broad top-level `--scope <dir>`** (`sync` refuses `>= 5,000` files without `--allow-large-sync`)—start with `slice --root . --outline-on-overflow` (or `sync --scope <leaf-package> --skip-unparseable`).
 
 ## Routing Precedence (When to Slice vs. Read Directly)
 
 1. **Check Scale & Monoliths First (`map --recommend-workflow` or `route`):**
    - When `.codegraph/graph.sqlite` exists (or after `sync`), run `codegraph-slicer map --db "$GRAPH" --recommend-workflow --format markdown` (or `codegraph-slicer route --db "$GRAPH" --prompt "<task>"`) **before** running `find`, `wc -l`, or `cat`/`Read` on source files. Do not guess repository scale by counting files in a single subdirectory.
 2. **Graph-Eligible / Monolith Scope (`bypass_slicer: false`, e.g. `mode: "slice_monoliths"` or `graph_optional`): use `codegraph-slicer slice` first** whenever `ScaleRecommendation` reports `bypass_slicer: false` (repositories `>= 30` files or `>= 5,000` LOC in Java/TS/JS, `>= 50` files or `>= 7,500` LOC in Python, or any repository with `slice_targets` monoliths `>= 300` lines or `>= 15` definitions) or when callers, callees, and interface implementations span multiple packages:
-   - **Front-load one batched `slice` early:** Pass 3–8 target `path/file.ext:Class.method` or `path/file.ext:ClassName` anchors in a single batched `codegraph-slicer slice --snapshot --db "$GRAPH" --max-tokens 8000 --format xml <anchors...>` call so the deduplicated slice is locked into the early prompt cache prefix. Never run separate `slice` calls in a shell loop or across consecutive turns (if a follow-up `slice` is required later in the session, pass `--dedup-session` to elide already-cached types and callers).
-   - **Prefer `Class.method` anchors when known, or `Class` anchors when method names are unknown:** When slicing multiple classes, pass specific methods from `map` (e.g. `path/file.ext:Service.handle`) when known; if a class's exact method names are not yet known, pass the class anchor directly (`path/file.ext:ClassName`) rather than guessing method names.
+   - **Front-load one batched `slice` early:** Pass 3–8 target `path/file.ext:Class.method` or `path/file.ext:ClassName` anchors in a single batched `codegraph-slicer slice --snapshot --db "$GRAPH" --outline-on-overflow --max-tokens 8000 --format xml <anchors...>` call so the deduplicated slice is locked into the early prompt cache prefix. Never run separate `slice` calls in a shell loop or across consecutive turns (if a follow-up `slice` is required later in the session, pass `--dedup-session` to elide already-cached types and callers).
+   - **Prefer `Class.method` anchors or `--outline` on large classes; never slice whole `*Test.*` classes:** When slicing multiple classes, pass specific methods from `map` (e.g. `path/file.ext:Service.handle`) when known; if a class's exact method names are not yet known, pass `--outline` (or `--outline-on-overflow`) rather than dumping 3+ whole classes into an 8k budget. Use `grep`/`sed` for large `*Test.*` files instead of slicing entire test suites.
    - **Bounded `Read`-before-`Edit` (avoid the double-context tax):** Never `Read` or `cat` an entire large file (`>= 300` lines) whose methods are already in `<target_implementations>`. When `Edit` requires `Read` first (or when inspecting condensed lines), call `Read` with `offset=<start_line>` and `limit=<end_line - start_line + 1>` from `<code_slice lines="start-end">` (or pass `--target-mode skeleton` to `slice` if you plan to read the target files directly).
 3. **Compact Scope & Python Segregation Gate (`bypass_slicer: true` / `mode: "map_then_read"`; skip `slice` and `delta`)** when:
    - `ScaleRecommendation` reports `bypass_slicer: true` (`< 30` files AND `< 5,000` LOC across Java/TS/JS, or `< 50` files AND `< 7,500` LOC for Python-only repositories, with no monoliths `>= 300` lines / `>= 15` definitions and `< 40` cross-file edges),
