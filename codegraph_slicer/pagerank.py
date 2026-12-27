@@ -865,7 +865,7 @@ class _OutlineSelectionTracker:
     def _apply_initial_selected(self):
         b = self.builder
         for path, entity_id in list(self.selected):
-            if path in b.ranked_path_set and entity_id in b.ids[path]:
+            if path in b.ranked_path_set and (path, entity_id) in b.entity_costs:
                 self._apply(path, entity_id)
 
     def _entity_entry_len(self, path, count):
