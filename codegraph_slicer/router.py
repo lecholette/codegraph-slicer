@@ -584,10 +584,20 @@ def _is_small_modular_task(m: StructuralMetrics, s: FourAxisScores, has_mono_hub
     return 1 <= len(m.target_files) <= 2 and m.target_loc < 300 and s.d_coupling < 0.30
 
 
+def _is_small_single_file_task(
+    m: StructuralMetrics, s: FourAxisScores, has_mono_hub: bool
+) -> bool:
+    if m.anchor_mode == "repository_fallback" or has_mono_hub:
+        return False
+    return len(m.target_files) == 1 and m.target_loc < 350 and s.d_coupling < 0.30
+
+
 def _select_tier_and_workflow(m: StructuralMetrics, s: FourAxisScores) -> tuple[str, str, bool]:
     if _is_tiny_single_file(m):
         return "low", "bypass_direct_read", True
     has_mono_hub = _has_monolith_or_hub(m)
+    if _is_small_single_file_task(m, s, has_mono_hub):
+        return "low", "bypass_direct_read", True
     if _is_small_modular_task(m, s, has_mono_hub):
         return "low", "repo_map_and_path_hint", True
     if s.r_struct >= 0.58 or s.d_coupling >= 0.65 or (m.anchor_mode == "repository_fallback" and m.source_loc >= 2500):

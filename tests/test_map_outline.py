@@ -1,5 +1,6 @@
 import json
 import re
+import time
 
 import pytest
 
@@ -276,3 +277,59 @@ def test_outline_api_accepts_each_rank_seed_form(tmp_path):
         with GraphStore(db, readonly=True) as store:
             payload = build_repo_outline(store, max_tokens=2000, **kwargs)
         assert [file["path"] for file in payload["files"]] == ["pkg/a.py"]
+
+
+def test_unseeded_outline_large_graph_is_fast_and_bounded(tmp_path):
+    db_path = tmp_path / "large-outline.sqlite"
+    with GraphStore(db_path) as store:
+        conn = store.db
+        conn.execute("PRAGMA synchronous = OFF")
+        file_rows = []
+        symbol_rows = []
+        edge_rows = []
+        for i in range(60):
+            path = f"pkg/mod_{i}.py"
+            module = f"pkg.mod_{i}"
+            file_rows.append((path, module, f"sha_{i}", 50, ""))
+            for j in range(5):
+                symbol_rows.append((
+                    f"{module}:Class_{i}.fn_{i}_{j}",
+                    path,
+                    module,
+                    f"Class_{i}.fn_{i}_{j}",
+                    "function",
+                    j * 8 + 1,
+                    j * 8 + 6,
+                    f"def fn_{i}_{j}(x):",
+                    "return x",
+                    2,
+                    6,
+                ))
+        for e in range(600):
+            src = e % 60
+            dst = (e // 60 + src + 1) % 60
+            src_mod = f"pkg.mod_{src}"
+            dst_mod = f"pkg.mod_{dst}"
+            edge_rows.append((
+                f"pkg/mod_{src}.py",
+                f"{src_mod}:Class_{src}.fn_{src}_{e % 5}",
+                f"{dst_mod}:Class_{dst}.fn_{dst}_{(e // 7) % 5}",
+                "CALLS",
+                e + 1,
+            ))
+        conn.executemany("INSERT INTO files VALUES (?, ?, ?, ?, ?)", file_rows)
+        conn.executemany(
+            "INSERT INTO symbols VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            symbol_rows,
+        )
+        conn.executemany("INSERT INTO edges VALUES (?, ?, ?, ?, ?)", edge_rows)
+        conn.commit()
+
+        with GraphStore(db_path, readonly=True) as readonly_store:
+            started = time.perf_counter()
+            payload = build_repo_outline(readonly_store, max_tokens=2000)
+            elapsed = time.perf_counter() - started
+    assert elapsed < 2.0
+    assert payload["schema_version"] == 1
+    assert payload["tokens"] <= 2000
+    assert payload["files"]
