@@ -144,7 +144,7 @@ def test_router_workflows_model_agnostic_and_cli(tmp_path: Path, capsys) -> None
         store.sync_workspace(ent_root)
         res_leaf = route_prompt(store, "Update leaf_0.py to adjust return value")
         assert res_leaf["recommended_tier"] == "low"
-        assert res_leaf["workflow_mode"] == "repo_map_and_path_hint"
+        assert res_leaf["workflow_mode"] == "bypass_direct_read"
         assert res_leaf["bypass_slicer"] is True
 
         res_mono = route_prompt(
@@ -310,10 +310,10 @@ def test_1m_loc_graphstore_scale_route_and_anchor_recovery_speed(tmp_path: Path)
 
         assert sum(r[3] for r in file_rows) >= 1_000_000
 
-        # 1. Localized leaf in 1M-LOC repo -> repo_map_and_path_hint, <25 ms
+        # 1. Localized leaf in 1M-LOC repo -> bypass_direct_read, <25 ms
         r_leaf = route_prompt(store, "Fix rounding in services/billing/charge_splitter.py:ChargeSplitter.split_charge")
         assert r_leaf["latency_ms"] < 25.0
-        assert r_leaf["workflow_mode"] == "repo_map_and_path_hint"
+        assert r_leaf["workflow_mode"] == "bypass_direct_read"
         assert r_leaf["bypass_slicer"] is True
         assert "services.billing.charge_splitter:ChargeSplitter.split_charge" in r_leaf["resolved_anchors"]
 
@@ -653,6 +653,94 @@ def test_compact_method_condensation_and_ts_cache_fallback():
 
 
 
+
+
+def test_router_small_single_file_bypass_conditions(tmp_path):
+    small_metrics = StructuralMetrics(
+        anchor_mode="explicit",
+        resolved_anchors=["small.py:compute"],
+        target_files=["small.py"],
+        slice_targets=[],
+        source_files=10,
+        source_loc=1200,
+        target_loc=200,
+        max_file_loc=200,
+        max_file_defs=5,
+        max_cc=4,
+        cross_file_edges=2,
+        caller_files=1,
+        ambiguity=0.1,
+        broad_count=0,
+        constraint_count=0,
+    )
+    small_scores = score_four_axes(small_metrics)
+    assert _select_tier_and_workflow(small_metrics, small_scores) == (
+        "low",
+        "bypass_direct_read",
+        True,
+    )
+
+    monolith_metrics = StructuralMetrics(
+        anchor_mode="explicit",
+        resolved_anchors=["giant.py:run"],
+        target_files=["giant.py"],
+        slice_targets=["giant.py"],
+        source_files=10,
+        source_loc=1200,
+        target_loc=900,
+        max_file_loc=900,
+        max_file_defs=40,
+        max_cc=30,
+        cross_file_edges=2,
+        caller_files=1,
+        ambiguity=0.1,
+        broad_count=0,
+        constraint_count=0,
+    )
+    assert _select_tier_and_workflow(
+        monolith_metrics, score_four_axes(monolith_metrics)
+    )[1] != "bypass_direct_read"
+
+    coupled_metrics = StructuralMetrics(
+        anchor_mode="explicit",
+        resolved_anchors=["small.py:coupled"],
+        target_files=["small.py"],
+        slice_targets=[],
+        source_files=10,
+        source_loc=1200,
+        target_loc=200,
+        max_file_loc=200,
+        max_file_defs=5,
+        max_cc=4,
+        cross_file_edges=0,
+        caller_files=0,
+        ambiguity=0.1,
+        broad_count=0,
+        constraint_count=0,
+    )
+    coupled_scores = FourAxisScores(0.1, 0.5, 0.1, 0.1, 0.2)
+    assert _select_tier_and_workflow(coupled_metrics, coupled_scores)[1] != "bypass_direct_read"
+
+    multi_metrics = StructuralMetrics(
+        anchor_mode="explicit",
+        resolved_anchors=["a.py:one", "b.py:two"],
+        target_files=["a.py", "b.py"],
+        slice_targets=[],
+        source_files=10,
+        source_loc=1200,
+        target_loc=200,
+        max_file_loc=100,
+        max_file_defs=5,
+        max_cc=4,
+        cross_file_edges=2,
+        caller_files=1,
+        ambiguity=0.1,
+        broad_count=0,
+        constraint_count=0,
+    )
+    assert _select_tier_and_workflow(
+        multi_metrics, score_four_axes(multi_metrics)
+    ) == ("low", "repo_map_and_path_hint", True)
 
 
 def test_cli_version_flag_reports_package_version(capsys):
