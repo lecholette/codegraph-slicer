@@ -413,6 +413,61 @@ _EXTENSION_EXTRACTORS = {
     **{ext: _dispatch_ts_js for ext in TS_JS_EXTENSIONS},
 }
 
+_DEFINITION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def _own_nodes(node: ast.AST) -> list[ast.AST]:
+    """Descendants of `node` in pre-order, not entering nested definitions."""
+    nodes: list[ast.AST] = []
+    stack = list(reversed(list(ast.iter_child_nodes(node))))
+    while stack:
+        current = stack.pop()
+        if isinstance(current, _DEFINITION_NODES):
+            continue
+        nodes.append(current)
+        stack.extend(reversed(list(ast.iter_child_nodes(current))))
+    return nodes
+
+
+def _mentions_declarations(text: str) -> bool:
+    return "global" in text or "nonlocal" in text
+
+
+def _declarations(statements, scan: bool) -> tuple[set[str], set[str]]:
+    global_names: set[str] = set()
+    nonlocal_names: set[str] = set()
+    if not scan:
+        return global_names, nonlocal_names
+
+    class Declarations(ast.NodeVisitor):
+        def visit_Global(self, node):
+            global_names.update(node.names)
+
+        def visit_Nonlocal(self, node):
+            nonlocal_names.update(node.names)
+
+        def scope(self, node):
+            return
+
+        visit_FunctionDef = scope
+        visit_AsyncFunctionDef = scope
+        visit_ClassDef = scope
+        visit_Lambda = scope
+
+    visitor = Declarations()
+    for statement in statements:
+        visitor.visit(statement)
+    return global_names, nonlocal_names
+
+
+def _mark_global_bindings_unknown(tree, module_frame, bindings, scan: bool) -> None:
+    for node in ast.walk(tree):
+        if isinstance(node, _DEFINITION_NODES):
+            declared = _declarations(node.body, scan)[0]
+            if declared:
+                for name in declared & bindings(node.body).keys():
+                    module_frame[name] = "?" + name
+
 
 def extract_file(
     path: str,
@@ -476,6 +531,7 @@ def extract_file(
     protocol_classes: set[str] = set()
     abc_classes: set[str] = set()
     is_test = is_test_path(path)
+    has_declarations = _mentions_declarations(text)
 
     def owner() -> str:
         return module + ":" + ".".join(scope)
@@ -600,30 +656,6 @@ def extract_file(
         for statement in statements:
             visitor.visit(statement)
         return result
-
-    def declarations(statements):
-        global_names: set[str] = set()
-        nonlocal_names: set[str] = set()
-
-        class Declarations(ast.NodeVisitor):
-            def visit_Global(self, node):
-                global_names.update(node.names)
-
-            def visit_Nonlocal(self, node):
-                nonlocal_names.update(node.names)
-
-            def scope(self, node):
-                return
-
-            visit_FunctionDef = scope
-            visit_AsyncFunctionDef = scope
-            visit_ClassDef = scope
-            visit_Lambda = scope
-
-        visitor = Declarations()
-        for statement in statements:
-            visitor.visit(statement)
-        return global_names, nonlocal_names
 
     def walrus_bindings(node):
         result: set[str] = set()
@@ -1013,16 +1045,6 @@ def extract_file(
                 )
             )
 
-            # Nested definitions have independent complexity; they do not increase their parent's cx.
-            def branches(current):
-                for child in ast.iter_child_nodes(current):
-                    if isinstance(
-                        child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-                    ):
-                        continue
-                    yield child
-                    yield from branches(child)
-
             branch_types = (
                 ast.If,
                 ast.For,
@@ -1037,10 +1059,12 @@ def extract_file(
                 ast.Match,
                 ast.comprehension,
             )
+            # Nested definitions have independent complexity; they do not increase their parent's cx.
+            own_nodes = [] if is_class else _own_nodes(node)
             cx = (
                 1
                 if is_class
-                else 1 + sum(isinstance(n, branch_types) for n in branches(node))
+                else 1 + sum(isinstance(n, branch_types) for n in own_nodes)
             )
             symbols.append(
                 Symbol(
@@ -1093,7 +1117,9 @@ def extract_file(
                     emit(reference(base), "INHERITS", base.lineno)
             frames.append(local)
             frame_kinds.append(kind)
-            global_names, nonlocal_names = declarations(node.body) if not is_class else (set(), set())
+            global_names, nonlocal_names = (
+                _declarations(node.body, has_declarations) if not is_class else (set(), set())
+            )
             frame_globals.append(global_names)
             frame_nonlocals.append(nonlocal_names)
             frame_local_types.append(local_types)
@@ -1133,7 +1159,7 @@ def extract_file(
                             prev_re = local_elem_types.get(vname, ())
                             local_elem_types[vname] = tuple(dict.fromkeys([*prev_re, *dedup_re]))
 
-                for stmt in branches(node):
+                for stmt in own_nodes:
                     if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
                         vname = stmt.target.id
                         tt = _type_targets(stmt.annotation)
@@ -1369,10 +1395,7 @@ def extract_file(
 
     frames.append(bindings(tree.body))
     # A function or class body that declares `global Name` and binds it makes the module name unknown.
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            for name in declarations(node.body)[0] & bindings(node.body).keys():
-                frames[0][name] = "?" + name
+    _mark_global_bindings_unknown(tree, frames[0], bindings, has_declarations)
     # Re-exports follow the module's own final bindings (HELP.md "Analysis limits").
     for name, target in frames[0].items():
         edges.append(Edge(f"{module}.{name}", target, "ALIAS", 0))
